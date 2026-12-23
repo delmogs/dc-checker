@@ -6,7 +6,7 @@ Terminal Discord username availability checker using the unauthenticated registr
 
 ## Features
 - **Engine:** `curl_cffi` (Chrome TLS/HTTP2 impersonation) + `uvloop` on Linux/macOS, with automatic fallback to `httpx` and standard `asyncio`.
-- **Bandwidth-Saving Rotation:** Reuses each rotating proxy tunnel for a configurable HTTP/2 micro-burst (`1-10` checks, auto-tuned down on `429`) before rotating IPs.
+- **Bandwidth-Saving Rotation:** Reuses each rotating proxy tunnel for a configurable HTTP/2 micro-burst (`1-15` checks, auto-tuned down on `429`) before rotating IPs.
 - **Scan Modes:** 2/3/4-character, custom length (`5-32`), specific usernames, phonetic/pattern masks (`KVKV`, `KVCKV`, `L.LL`, custom), `.txt` wordlists, and a watchlist drop monitor.
 - **Rarity Ranking:** Scores and sorts available hits `[S / A / B / C]` by length, letter purity, pronounceability, and symmetry.
 - **Crash-Safe Storage & Budget Guard:** Streams hits (`results/<profile>.txt`) and checked history (`history/<profile>.checked`) to disk mid-scan, tracks estimated MB/cost, and supports a hard MB stop cap.
@@ -16,7 +16,7 @@ Terminal Discord username availability checker using the unauthenticated registr
 Requires Python 3.10+.
 
 ```bash
-git clone [https://github.com/delmogs/dc-checker.git](https://github.com/delmogs/dc-checker.git)
+git clone https://github.com/delmogs/dc-checker.git
 cd dc-checker
 python3 -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate

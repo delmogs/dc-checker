@@ -620,7 +620,7 @@ class AdaptiveController:
         self.outcomes: Deque[bool] = deque(maxlen=30)
         self.latencies_ms: Deque[int] = deque(maxlen=40)
         self.extra_delay: float = 0.0
-        self.burst_limit: int = max(1, min(initial_burst, 10))
+        self.burst_limit: int = max(1, min(initial_burst, 15))
         self.est_bytes: int = 0
         self.tunnels_opened: int = 0
 
@@ -795,6 +795,16 @@ async def close_client(client: Any, is_curl: bool) -> None:
             await client.aclose()
     except Exception:
         pass
+
+
+def is_captcha_response(resp: Any) -> bool:
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            return any(k in data for k in ("captcha_key", "captcha_sitekey", "captcha_service"))
+    except Exception:
+        pass
+    return False
 
 
 def parse_discord_400(resp: Any) -> str:
@@ -1034,6 +1044,8 @@ async def probe_single_proxy(proxy_url: Optional[str]) -> Tuple[str, int, str]:
         )
         ms = int((time.monotonic() - t0) * 1000)
         eng = "chrome-tls" if is_curl else "httpx"
+        if resp.status_code == 400 and is_captcha_response(resp):
+            return "CAP", ms, f"CAPTCHA blocked ({eng})"
         if resp.status_code in (200, 400):
             return "OK", ms, f"HTTP {resp.status_code} ({eng})"
         if resp.status_code == 429:
@@ -1099,7 +1111,7 @@ async def run_batch(
         proxy_mode = "none"
 
     burst_cfg = burst_override if burst_override is not None else int(cfg.get("burst_per_ip", 3))
-    burst_cfg = max(1, min(burst_cfg, 10))
+    burst_cfg = max(1, min(burst_cfg, 15))
     max_mb = max_mb_override if max_mb_override is not None else float(cfg.get("max_mb_per_batch", 0.0))
     price_per_gb = float(cfg.get("price_per_gb", 1.0))
 
@@ -1399,6 +1411,24 @@ async def run_batch(
                             break
 
                         if resp.status_code == 400:
+                            if is_captcha_response(resp):
+                                ctrl.record(True, ms, burst_idx)
+                                if proxy_mode == "gateway":
+                                    await rotate_gw()
+                                elif proxy_mode == "list" and list_pool is not None and proxy_state is not None:
+                                    await list_pool.mark_failed(proxy_state)
+                                if attempt < max_attempts and not stop_event.is_set():
+                                    await asyncio.sleep(0.5)
+                                    continue
+                                async with state_lock:
+                                    errors.append((username, "CAPTCHA"))
+                                    recent_events.append(f"cap   {username} (ip flagged)")
+                                    consecutive_failures += 1
+                                    if consecutive_failures >= 15:
+                                        stopped_early = True
+                                        stop_reason = "15 consecutive CAPTCHA/errors. Proxy pool may be flagged."
+                                        stop_event.set()
+                                break
                             ctrl.record(False, ms, burst_idx)
                             reason = parse_discord_400(resp)
                             async with state_lock:
@@ -1454,6 +1484,9 @@ async def run_batch(
                             await rotate_gw()
                         elif proxy_mode == "list" and list_pool is not None and proxy_state is not None:
                             await list_pool.mark_failed(proxy_state)
+                            old_c = list_clients.pop(proxy_state.url, None)
+                            if old_c is not None:
+                                await close_client(old_c[0], old_c[1])
                         if attempt < max_attempts and not stop_event.is_set():
                             await asyncio.sleep(0.6)
                             continue
@@ -2125,8 +2158,8 @@ def settings_menu(cfg: dict) -> None:
             gw = console.input(f"  gateway workers [{gw_w}, recommended 12-30]: ").strip()
             if gw.isdigit() and 1 <= int(gw) <= 100:
                 cfg["concurrency_gateway"] = int(gw)
-            b_in = console.input(f"  HTTP/2 checks per IP before rotate [{burst}, 1-10, rec 3]: ").strip()
-            if b_in.isdigit() and 1 <= int(b_in) <= 10:
+            b_in = console.input(f"  HTTP/2 checks per IP before rotate [{burst}, 1-15, rec 3-5]: ").strip()
+            if b_in.isdigit() and 1 <= int(b_in) <= 15:
                 cfg["burst_per_ip"] = int(b_in)
             pl = console.input(f"  list workers [{pl_w}]: ").strip()
             if pl.isdigit() and 1 <= int(pl) <= 30:
@@ -2379,7 +2412,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--interval", type=int, default=60, help="Watchlist poll interval in seconds")
     p.add_argument("--count", type=int, help="Number of usernames to check")
     p.add_argument("--workers", type=int, help="Override worker concurrency")
-    p.add_argument("--burst", type=int, help="Override HTTP/2 checks per IP before rotating (1-10)")
+    p.add_argument("--burst", type=int, help="Override HTTP/2 checks per IP before rotating (1-15)")
     p.add_argument("--max-mb", type=float, dest="max_mb", help="Hard proxy bandwidth cap in MB")
     return p
 
