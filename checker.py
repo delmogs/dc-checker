@@ -276,14 +276,23 @@ def save_proxy_list(urls: List[str]) -> None:
 
 
 def copy_to_clipboard(text: str) -> Tuple[bool, str]:
-    wl = shutil.which("wl-copy")
-    if not wl:
-        return False, "wl-copy not found"
-    try:
-        subprocess.run([wl], input=text.encode("utf-8"), check=True)
-        return True, "copied to clipboard"
-    except Exception as exc:
-        return False, str(exc)
+    candidates = [
+        (["wl-copy"], "wl-copy"),
+        (["pbcopy"], "pbcopy"),
+        (["xclip", "-selection", "clipboard"], "xclip"),
+        (["xsel", "--clipboard", "--input"], "xsel"),
+        (["clip"], "clip"),
+    ]
+    for cmd, bin_name in candidates:
+        exe = shutil.which(bin_name)
+        if not exe:
+            continue
+        try:
+            subprocess.run([exe] + cmd[1:], input=text.encode("utf-8"), check=True)
+            return True, f"copied to clipboard ({bin_name})"
+        except Exception as exc:
+            return False, str(exc)
+    return False, "no clipboard tool found (install wl-copy, xclip, or pbcopy)"
 
 
 def score_username(u: str) -> Tuple[str, int]:
@@ -761,8 +770,12 @@ def make_client(proxy_url: Optional[str], max_clients: int = 4) -> Tuple[Any, bo
             "timeout": 15,
         }
         if proxy_url:
+            if proxy_url.startswith("socks5://"):
+                proxy_url = "socks5h://" + proxy_url[len("socks5://"):]
             kwargs["proxy"] = proxy_url
         return CurlAsyncSession(**kwargs), True
+    if proxy_url and proxy_url.startswith("socks5h://"):
+        proxy_url = "socks5://" + proxy_url[len("socks5h://"):]
     client = httpx.AsyncClient(
         proxy=proxy_url,
         http2=(proxy_url is None),
@@ -1214,7 +1227,7 @@ async def run_batch(
 
         return Panel(
             Group(*body_parts),
-            title=f"[bold {C_ACCENT}]dc-checker v4[/bold {C_ACCENT}] [{C_MUTED}]ctrl+c to stop & save[/{C_MUTED}]",
+            title=f"[bold {C_ACCENT}]dc-checker v4-beta[/bold {C_ACCENT}] [{C_MUTED}]ctrl+c to stop & save[/{C_MUTED}]",
             title_align="left",
             border_style=C_BORDER,
             box=box.ROUNDED,
@@ -1671,7 +1684,7 @@ def render_header(cfg: dict) -> None:
     console.print(
         Panel(
             grid,
-            title=f"[bold {C_ACCENT}]dc-checker[/bold {C_ACCENT}] [{C_MUTED}]v4[/{C_MUTED}]",
+            title=f"[bold {C_ACCENT}]dc-checker[/bold {C_ACCENT}] [{C_MUTED}]v4-beta[/{C_MUTED}]",
             title_align="left",
             border_style=C_BORDER,
             box=box.ROUNDED,
@@ -2356,6 +2369,7 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="dc-checker", description="High-throughput Discord username checker")
+    p.add_argument("-v", "--version", action="version", version="dc-checker 0.4.0-beta")
     p.add_argument("--check", help="Comma-separated specific usernames to check")
     p.add_argument("--pattern", help="Pattern mask (e.g. KVKV, KVCKV, L.LL, x_LL)")
     p.add_argument("--length", type=int, help="Random username length (2-32)")
@@ -2396,7 +2410,7 @@ def main() -> None:
         menu.add_row("7", "Watchlist monitor", "poll targets + instant drop alert")
         menu.add_row("8", "Custom length (5-32)", "any valid Discord length")
         menu.add_row("", "", "")
-        menu.add_row("r", "Results", "ranked hits [S/A/B/C] + wl-copy")
+        menu.add_row("r", "Results", "ranked hits [S/A/B/C] + clipboard")
         menu.add_row("s", "Settings", "proxy, burst, MB cap, webhook, speed")
         menu.add_row("q", "Quit", "")
 
