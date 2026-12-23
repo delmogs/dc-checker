@@ -1,6 +1,6 @@
 # dc-checker
 
-> **Beta (`v0.5.0-beta`):** Active beta release. Expect bugs and breaking changes. Built with AI assistance and uses an undocumented unauthenticated Discord endpoint that Discord can throttle or change without notice.
+> **Beta (`v0.6.0-beta`):** Active beta release. Expect bugs and breaking changes. Built with AI assistance and uses an undocumented unauthenticated Discord endpoint that Discord can throttle or change without notice.
 
 High-throughput Discord username availability checker with both a **Rich Terminal UI** and a **zero-dependency Local Desktop GUI** (`127.0.0.1`). No Discord account token required - bring your own proxies and optional Discord webhook.
 
@@ -40,6 +40,7 @@ python checker.py --watch target1,target2 --interval 60
 ## Architecture
 ```text
 checker.py            # CLI + Terminal/GUI launcher
+core/cache.py         # Global SQLite WAL cache for taken/invalid deduplication & resets
 core/config.py        # Settings, proxy parsing, stats cache, clipboard, CSV/JSON exports
 core/dictionaries.py  # 7 curated packs + ~370k English dictionary loader
 core/generators.py    # Validation, rarity scoring, pattern/length/variant generators

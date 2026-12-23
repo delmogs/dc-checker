@@ -13,6 +13,7 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 import httpx
 
+from core.cache import record_batch
 from core.config import (
     RESULTS_DIR,
     VERSION,
@@ -184,11 +185,10 @@ class BatchResult:
     retries_total: int = 0
     retries_note: str = ""
     unverified_hits: int = 0
+    completed_count: int = 0
 
 
 class StreamingResultsWriter:
-    """Crash-safe incremental writer for per-profile results .txt and .checked history."""
-
     def __init__(self, meta: BatchMeta) -> None:
         self.meta = meta
         self.filepath = RESULTS_DIR / f"{meta.profile_key}.txt"
@@ -196,7 +196,7 @@ class StreamingResultsWriter:
         self.new_saved: int = 0
         self.batch_header_written: bool = False
         self._pending_hits: List[str] = []
-        self._pending_hist: List[str] = []
+        self._pending_cache: List[Tuple[str, str]] = []
         self._last_flush: float = time.monotonic()
         self._init_file()
 
@@ -220,20 +220,26 @@ class StreamingResultsWriter:
                     self.existing.add(s.lower())
 
     def queue_hit(self, username: str) -> None:
+        self._pending_cache.append((username, "available"))
         if username not in self.existing:
             self.existing.add(username)
             self._pending_hits.append(username)
             self.new_saved += 1
 
+    def queue_taken(self, username: str) -> None:
+        self._pending_cache.append((username, "taken"))
+
+    def queue_invalid(self, username: str) -> None:
+        self._pending_cache.append((username, "invalid"))
+
     def queue_checked(self, username: str) -> None:
-        if not self.meta.is_specific:
-            self._pending_hist.append(username)
+        self._pending_cache.append((username, "taken"))
 
     def maybe_flush(self, force: bool = False) -> None:
         now = time.monotonic()
         if (
             not force
-            and len(self._pending_hist) < 25
+            and len(self._pending_cache) < 25
             and not self._pending_hits
             and (now - self._last_flush) < 2.0
         ):
@@ -248,9 +254,9 @@ class StreamingResultsWriter:
                     fh.write(u + "\n")
             self._pending_hits.clear()
             invalidate_stats_cache()
-        if self._pending_hist:
-            append_checked_history(self.meta.profile_key, self._pending_hist)
-            self._pending_hist.clear()
+        if self._pending_cache:
+            record_batch(self._pending_cache, source=self.meta.profile_key)
+            self._pending_cache.clear()
         self._last_flush = now
 
     @property
@@ -935,9 +941,9 @@ async def run_batch(
                                         writer.queue_hit(username)
                                     else:
                                         taken.append(username)
+                                        writer.queue_taken(username)
                                         recent_events.append(f"taken {username} (re-verified)")
                                     checked_ok.append(username)
-                                    writer.queue_checked(username)
                                     writer.maybe_flush()
                                     consecutive_failures = 0
                                 if v_state in ("confirmed", "unverified") and instant_wh:
@@ -946,7 +952,7 @@ async def run_batch(
                                 async with state_lock:
                                     taken.append(username)
                                     checked_ok.append(username)
-                                    writer.queue_checked(username)
+                                    writer.queue_taken(username)
                                     writer.maybe_flush()
                                     recent_events.append(f"taken {username}")
                                     consecutive_failures = 0
@@ -985,7 +991,7 @@ async def run_batch(
                             async with state_lock:
                                 invalid.append((username, reason))
                                 checked_ok.append(username)
-                                writer.queue_checked(username)
+                                writer.queue_invalid(username)
                                 writer.maybe_flush()
                                 recent_events.append(f"skip  {username} ({reason})")
                                 consecutive_failures = 0
@@ -1102,6 +1108,7 @@ async def run_batch(
         retries_total=ctrl.total_retries(),
         retries_note=ctrl.retries_summary(),
         unverified_hits=unverified_hits,
+        completed_count=done_count,
     )
     emit(force=True, status="stopped" if stopped_early else "finished")
     return res, writer
@@ -1211,8 +1218,10 @@ async def run_watchlist_monitor(
                                         await send_instant_hit_webhook(wh_url, u, "watchlist")
                             else:
                                 statuses[u] = ("taken", now_t)
+                                record_batch([(u, "taken")], source="watchlist")
                         else:
                             statuses[u] = ("taken", now_t)
+                            record_batch([(u, "taken")], source="watchlist")
                     elif resp.status_code == 429:
                         statuses[u] = ("rate-limited", now_t)
                     else:

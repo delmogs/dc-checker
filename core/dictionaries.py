@@ -352,6 +352,305 @@ def _read_full_dict() -> List[str]:
     return words
 
 
+BURNED_EXACT_WORDS = {
+    "abyss", "acid", "admin", "aether", "alone", "alpha", "amber", "angel", "angst",
+    "anime", "anubis", "apollo", "apple", "arctic", "ares", "artemis", "ash", "ashen",
+    "aspen", "asylum", "athena", "atlas", "aura", "aurora", "autumn", "avalon", "azure",
+    "bane", "bash", "berry", "black", "blade", "blank", "bleed", "blind", "bliss",
+    "blood", "bloom", "blue", "blur", "bone", "boot", "broken", "burn", "byte", "cache",
+    "calm", "chaos", "cipher", "claw", "clean", "cloud", "cobalt", "code", "coffin",
+    "cold", "coma", "comet", "coral", "core", "corpse", "cosmos", "coven", "crash",
+    "creep", "crimson", "crypt", "crystal", "cult", "curse", "cursed", "cyber", "daemon",
+    "dagger", "dark", "darkness", "data", "dawn", "dead", "death", "decay", "delta",
+    "demon", "desert", "despair", "devil", "dirge", "doom", "dread", "dream", "drift",
+    "drown", "dusk", "dust", "echo", "eclipse", "edge", "ego", "ember", "empty", "enemy",
+    "enigma", "entropy", "envy", "epoch", "error", "escape", "ether", "evil", "exile",
+    "exit", "fade", "faint", "fake", "fall", "false", "fang", "fatal", "fate", "fault",
+    "fear", "feral", "fever", "fiend", "final", "fire", "flame", "flash", "flaw", "flesh",
+    "flux", "fog", "forest", "fork", "fossil", "freak", "freeze", "freya", "frost",
+    "fury", "gaia", "gale", "garnet", "gaze", "ghost", "ghoul", "glacier", "glade",
+    "glare", "glass", "glitch", "gloom", "gold", "gore", "goth", "gothic", "grave",
+    "greed", "green", "grief", "grim", "grime", "grin", "grip", "grit", "grove", "guilt",
+    "hack", "hades", "hail", "hallow", "halo", "hana", "harbor", "harm", "haru", "hash",
+    "hate", "haunt", "haunted", "havoc", "hazel", "haze", "heart", "heavy", "hell",
+    "helios", "hemlock", "hera", "hermes", "hex", "hide", "hikari", "hollow", "horizon",
+    "horror", "hoshi", "hound", "howl", "hydra", "hype", "ice", "iced", "icon", "idle",
+    "idol", "ignite", "indigo", "inferno", "insane", "iris", "iron", "isis", "ivory",
+    "jade", "jaded", "jail", "jasper", "jinx", "jolt", "judge", "juno", "kage", "kai",
+    "kali", "kami", "karma", "katana", "kaze", "keen", "kernel", "king", "kiri", "kitsune",
+    "knife", "knot", "koi", "kraken", "kuro", "kyoto", "lambda", "lantern", "laser",
+    "lava", "leaf", "leak", "lethal", "liar", "lich", "life", "light", "lilac", "lilith",
+    "lily", "limit", "link", "linux", "loki", "lone", "lonely", "loop", "lord", "lose",
+    "loser", "loss", "lost", "lotus", "love", "lucid", "lull", "luna", "lunar", "lure",
+    "lurk", "lust", "lynx", "lyric", "madness", "magic", "magma", "malice", "mania",
+    "manic", "maple", "marble", "mars", "mask", "matrix", "mauve", "meadow", "medusa",
+    "menace", "mental", "mercury", "mercy", "mesh", "mess", "meta", "meteor", "midnight",
+    "mind", "mirage", "mire", "mirror", "misery", "mist", "mizu", "mock", "momo", "monsoon",
+    "moon", "moor", "morbid", "mori", "mortal", "moss", "moth", "mourn", "murk", "muse",
+    "mute", "myth", "nadir", "naive", "nami", "natsu", "nebula", "necro", "neko", "nemesis",
+    "neon", "nerve", "nether", "nettle", "neural", "never", "nexus", "night", "nihil",
+    "nil", "ninja", "nix", "node", "noise", "none", "north", "nova", "null", "numb",
+    "nyx", "oak", "oath", "obey", "obsidian", "occult", "ocean", "ochre", "odin", "olive",
+    "omega", "omen", "onion", "onyx", "opal", "opaque", "opium", "oracle", "orbit",
+    "orchid", "origin", "orion", "orphan", "osiris", "otter", "outcast", "owl", "packet",
+    "pain", "pale", "panda", "pandora", "panic", "paradox", "parasite", "patch", "payload",
+    "peak", "pearl", "pegasus", "petal", "phantom", "phase", "phobia", "phobos", "phoenix",
+    "photon", "pierce", "pine", "pity", "pixel", "plague", "plain", "planet", "plasma",
+    "plea", "pluto", "poison", "poppy", "port", "pose", "poser", "power", "pray", "prey",
+    "pride", "primal", "prism", "prison", "probe", "proto", "proxy", "psyche", "psycho",
+    "pulsar", "pulse", "punish", "punk", "pure", "purge", "pyre", "python", "quartz",
+    "quasar", "quell", "query", "queue", "quiet", "rabid", "rage", "raid", "raiden",
+    "rain", "rainbow", "rancid", "random", "ransom", "rare", "rash", "rave", "raven",
+    "raw", "razor", "react", "reap", "reaper", "rebel", "red", "redis", "reef", "rei",
+    "reject", "relic", "ren", "render", "repo", "requiem", "reset", "resist", "revenge",
+    "revolt", "ridge", "rift", "rigid", "riku", "rin", "riot", "rip", "risk", "ritual",
+    "rival", "river", "roam", "robin", "rock", "rogue", "ronin", "root", "rose", "rot",
+    "rotten", "rough", "ruby", "ruin", "rune", "rush", "rust", "ryu", "sabbath", "sable",
+    "sage", "saint", "sakura", "samurai", "sand", "sane", "sapphire", "saturn", "savage",
+    "scab", "scar", "scare", "scorn", "scream", "scum", "sea", "seal", "secret", "sect",
+    "seed", "selene", "senpai", "seraph", "serpent", "seth", "sever", "severe", "shade",
+    "shadow", "shady", "shale", "shame", "shard", "sharp", "shatter", "shell", "shift",
+    "shiki", "shinobi", "shiro", "shiver", "shock", "shogun", "shore", "shred", "shriek",
+    "shroud", "shun", "sick", "sigil", "sigh", "signal", "silence", "silent", "silt",
+    "silver", "sin", "sinful", "sink", "sinner", "siren", "skeletal", "skull", "sky",
+    "slack", "slam", "slash", "slate", "slay", "sleet", "slice", "slick", "slime", "slip",
+    "slit", "sloth", "sludge", "slump", "smear", "smirk", "smoke", "smug", "snake", "snap",
+    "snare", "snarl", "sneak", "sneer", "snitch", "snow", "snub", "sober", "socket", "sol",
+    "solar", "solemn", "solid", "solo", "solstice", "somber", "sonnet", "soothe", "sora",
+    "sore", "sorrow", "soul", "sound", "sour", "sparrow", "spasm", "spawn", "specter",
+    "spectre", "spell", "sphinx", "spider", "spire", "spite", "split", "spoil", "spook",
+    "spring", "spruce", "squall", "stack", "stain", "stale", "stalk", "stalker", "star",
+    "stark", "starve", "static", "steal", "steel", "step", "sterile", "stern", "stiff",
+    "stigma", "still", "sting", "stitch", "stoic", "stolen", "stone", "storm", "strain",
+    "strand", "strange", "stray", "stream", "stress", "strife", "strike", "strip", "strive",
+    "stun", "styx", "subaru", "subtle", "sudo", "suffer", "sulk", "sullen", "summit", "sun",
+    "sunken", "super", "surf", "surge", "swamp", "swarm", "swap", "sway", "swear", "swift",
+    "swirl", "switch", "sworn", "sylph", "symbol", "synapse", "sync", "synth", "taboo",
+    "taint", "tame", "tangle", "target", "tarn", "taunt", "taut", "tear", "tease", "temp",
+    "temper", "tempest", "tempt", "tengu", "tense", "tenshi", "tensor", "tepid", "terminal",
+    "terror", "test", "tether", "theft", "thief", "thirst", "thistle", "thor", "thorn",
+    "thrash", "thread", "threat", "thrill", "throb", "throne", "thrust", "thug", "thunder",
+    "thwart", "thyme", "tide", "timber", "timid", "tinge", "tired", "titan", "token",
+    "toll", "tomb", "tome", "topaz", "tor", "torn", "torrent", "torture", "toxic", "toxin",
+    "trace", "track", "tragic", "traitor", "trance", "trap", "trauma", "treason", "tree",
+    "tremble", "tremor", "trench", "trial", "trick", "trigger", "trite", "triton", "trouble",
+    "truce", "tsuki", "tsunami", "tundra", "tunnel", "turbo", "turret", "twilight", "typhoon",
+    "tyr", "tyrant", "umber", "umbra", "uncanny", "undead", "undo", "undone", "unease",
+    "unfair", "unfit", "unholy", "unix", "unknown", "unlike", "unlock", "unmade", "unmask",
+    "unreal", "unrest", "unruly", "unsafe", "unsaid", "unseen", "unsent", "unsure", "untamed",
+    "untold", "untrue", "unveil", "unwell", "unwise", "uproar", "upset", "uranus", "urban",
+    "urge", "urn", "usagi", "user", "usurp", "utopia", "utter", "vacant", "vacate", "vague",
+    "vain", "vale", "valhalla", "valkyrie", "valley", "valor", "vampire", "vanish", "vanity",
+    "vapor", "vault", "vector", "veer", "veil", "vein", "velvet", "venal", "veneer", "venom",
+    "vent", "venus", "verbena", "verdant", "verge", "vermin", "vernal", "verse", "vertex",
+    "vertigo", "vesper", "vessel", "vesta", "vestige", "veto", "vex", "viable", "vial",
+    "vibe", "vice", "vicious", "victim", "victor", "video", "view", "vigil", "vigor", "vile",
+    "vilify", "villain", "vim", "vinyl", "violate", "violent", "violet", "viper", "viral",
+    "virtual", "virtue", "virus", "visage", "vision", "visor", "vista", "vital", "vivid",
+    "vixen", "vocal", "vogue", "voice", "void", "volatile", "volcano", "volley", "volt",
+    "voodoo", "vortex", "vouch", "vow", "vpn", "vulcan", "vulgar", "vulture", "wail",
+    "wait", "waive", "wake", "wallow", "wane", "wanton", "ward", "warden", "warlock", "wary",
+    "wasm", "waste", "watch", "water", "watt", "wave", "waver", "weak", "weary", "weasel",
+    "weather", "weave", "web", "weird", "welt", "whet", "whim", "whine", "whip", "whirl",
+    "whisper", "wicked", "widow", "wield", "wifi", "wild", "wile", "willow", "wilt", "wily",
+    "wince", "wind", "winter", "wire", "wiry", "wisp", "wispy", "witch", "wither", "witty",
+    "wizard", "woe", "woeful", "wolf", "womb", "wonder", "worker", "worn", "worry", "worse",
+    "worst", "wound", "wraith", "wrangle", "wrath", "wreak", "wreck", "wren", "wrench",
+    "wrest", "wretch", "wring", "writhe", "wrong", "wrought", "wry", "wyvern", "xenon",
+    "xml", "xor", "yami", "yaml", "yarrow", "yew", "yield", "ymir", "yokai", "yoko", "yoru",
+    "yoshi", "yui", "yuki", "yume", "yumi", "yuna", "yuri", "yuu", "yuuki", "zeal", "zealot",
+    "zen", "zenith", "zephyr", "zero", "zest", "zeus", "zig", "zip", "zombie",
+}
+
+_RARE_ADDITIONS: Dict[str, str] = {
+    "niche": (
+        "abeyance abscissa accismus acedia aculeate adumbrate aegrotat aglet aigrette "
+        "alembic algid alluvion aludel amaranthine ambry amice anabasis anacoluthon "
+        "anamnesis anfractuous anodyne anomie antinomy aphotic apocrypha aporia apothegm "
+        "apricity arbalest architrave argosy arras asyndeton atavism athame aumbry "
+        "autochthon avuncular badinage baldachin balefire barcarolle basinet bathos "
+        "bdellium bellwether benison bezant bibliopole bivouac blazonry bodkin bombazine "
+        "borborygmus bosky bourdon bricolage brocade brummagem bucolic burgeon cabochon "
+        "cacoethes caduceus caesura caliginous calumny camlet campanile canard canorous "
+        "caparison carcanet carillon caryatid casement catachresis catafalque cathexis "
+        "celerity cenobite cerement chalcedony chambray chantry chasuble chiaroscuro "
+        "chimerical cinerary cincture claque clerestory clinamen cloisonne colophon "
+        "comity compunction concinnity congeries contumely coruscate corybantic crepuscule "
+        "cynosure dalliance decussate defenestrate dehisce demiurge denouement desuetude "
+        "diaphanous didactic dimity disquisition dithyramb diurnal dolorous dragoman "
+        "dulcet ebullient ecdysis eclogue edacious effulgent eidolon elenchus eleemosynary "
+        "elision empyrean enallage encomium enervate enjambment ensconce ephemera epiclesis "
+        "epithalamion equipoise eremite ersatz eschaton estival etiolate eudaimonia "
+        "evanesce exegesis exiguous exordium expostulate exsanguinate extirpate fabliau "
+        "farrier fealty febrile feckless fenestration festoon fettle fimbriate flabellum "
+        "flambeau fleuron florescence flotsam florilegium foison fontanel forfend "
+        "foudroyant frangible fugacious fulgent fuliginous furbelow fustian gabardine "
+        "galimatias gallimaufry gambrel gaskin gelid geminate genuflect gewgaw gimcrack "
+        "glabrous glair glaucous glebe glissade glossolalia gnomic gonfalon gradine "
+        "graticule greaves grimoire grisaille grogram guerdon gules gyre habergeon "
+        "halidom hamartia hapax hauberk hebdomadal hebetude helicon hemistich hendiadys "
+        "heresiarch heuristic hibernal hidalgos hieratic hierophant hippocrene histrionic "
+        "hogshead holophrase homily horologium howdah hoyden hummock hyaline hymeneal "
+        "hypallage hyperborean hypnagogic hypostasis iambe ichneumon iconodule ideogram "
+        "idioblast ignis iliadic imago imbroglio immure impalpable impavid impecunious "
+        "imprimatur inchoate incunabula indite ineffable ineluctable inglenook inkle "
+        "insouciant intaglio interstice intransigent invective involucrum irenic isogloss"
+    ),
+    "goth": (
+        "accidia acherontic adytum aegirine alcazar algolagnia anathema ankou apotropaic "
+        "arcanist arcosolium aspergillum atramen atrorubent augury aumbry autocephalous "
+        "baleful barrowwight basilica belladonna benighted bezique blackletter bloodletting "
+        "boggart bonesetter brumous caducous caliginous capuchin carrion catalepsy "
+        "cataphract cenotaphic cerberus cerement charnelhouse chthonic cinerary circumambulate "
+        "claustral clavis clepsydra coenobite columbarium commination concubine confiteor "
+        "consanguine corbeau corbie crepuscular crozier crucifer cryptogram cucullate "
+        "culverin cypresses daemoniacal damascene darkling deadlight deasil decumbent "
+        "defunct deliquesce demoniac deodand derelict descant desecrate diablerie "
+        "diabolist diesirae dimness dirgeful disinter dismals disquietude dolmen "
+        "doppelganger dourness draugr dree drossiness dryasdust dungeoness duskiness "
+        "ebonize ectoplasm effluvium eidolon eldritchly elegiacal embalmer emaciate "
+        "empyema encaustic endlong enshroud entombment epicedium epigrapher erebean "
+        "escharotic eschatology excoriate execrate exequies exhumation exorcist exsanguine "
+        "falchion fantasmagoria feralness feretory fetidness feverfew filigreed flagellant "
+        "flammulated fletching flittermouse forebode forlornness foulness foxfire "
+        "freneticism fuligin fulminate funereal furies fuscous galbanum gallowsbird "
+        "gamboge gangrenous garrote gauntness gelidity genethliac ghastliness gibbet "
+        "glamourist gloominess gnashing goetia goetic gorgoneion gossamered gravedigger "
+        "graveness greybeard grimalkin grimness grisliest grotesquerie grue gruesomeness "
+        "guillotine gules gyromancy haggardness halberdier hallows hamadryad handfast "
+        "harbinger harrowing haruspex hauntings hawkmoth headstone hearselike heartache "
+        "hecatomb hellbender hellebore hellhound hempen henchman hereticism hermetist "
+        "hexagram hierodule hoarfrost hobgoblin hollowness homunculus horripilation "
+        "hospice houndstooth howlermonkey humeral hydropathy hymnal hypogeum"
+    ),
+    "com": (
+        "abjectly abjure abnegate abrade abscond abstruse acerbity acridity acrimony "
+        "adverse aesthete affray aghast agnostic alacrity alcazar alienated aloofness "
+        "amoralist amuck anachronism anathema anhedonia animus anomie antagonism apathy "
+        "apocryphal apostasy apostate apotheosis apparition arcanum ardency artifice "
+        "asceticism askance asperity aspersion asseverate astringent ataraxia atavistic "
+        "atrophy attenuation audacious augur austere autarky avaricious avulsion "
+        "backbiting balefire banefulness barratry bastinado bathos bedlamite beguile "
+        "belabor beleaguer bellicose belligerent bemoan benighted bereft besmirch "
+        "besotted bestial betoken bewail bewitched biliousness blackguard blague "
+        "blanching blaspheme blatancy bleakness blemish blighted blitheness bloodless "
+        "bludgeon blusterer bohemianism bombast boorishness brackish braggadocio "
+        "brashness bravado brazenness brevity brigandage brimstone broiling brooder "
+        "browbeat bruiser brusque brutality buccaneer buffoonery bulwark bungler "
+        "burlesque burnish butcherly cabalistic cacophony cadaverous cadge caitiff "
+        "calamitous callousness calumniate cankered cantankerous capitulate capricious "
+        "captious carouse carping castigate cataclysmic caustic cavil censorious "
+        "chagrin charlatan chary chastise chauvinist chicanery chide chimerical "
+        "choler choleric churlish circuitous clamorous clandestine clannish clemency "
+        "cliquish cloistered cloture clumsy coagulate coalesce coercion cogent "
+        "collusion combative complicit compunction conceited conciseness conclave "
+        "condescend condone conflagration confound congeal connivance connive "
+        "conscript consign conspiracy consternation constrained construe consummate "
+        "contagion contemn contentious contiguity contrite contumacy contumely "
+        "conundrum convulse copious coquette cordon corrosive corruptible coterie "
+        "countermand coup dastardly dauntless deadpan debacle debase debauchery "
+        "debilitate decadence decamp decapitate deceitful decimate declaim decrepit"
+    ),
+    "cyber": (
+        "abiword aead afxdp ahci amlogic anacron apparmor archlinux arping asn1 "
+        "aslr atexit autofs auxv backhaul backplane backpressure badblocks ballooning "
+        "base32 base58 base64 base85 bcache bcachefs binfmt binutils bitfield bitflip "
+        "bitrot bitstream bitvec blake2b blake2s blkdev blkio blkmq bmap bochs "
+        "bootchart bootloader bootmgr bpftrace brctl bsdlabel btree busybox byobu "
+        "bytecode cachyos callgraph capsh cbor ccache cdefs cgroups2 chardev checksum "
+        "chrooted cifs cgroupsv2 ckpt clflush clocksource cmpxchg cmsg coalesce "
+        "coldstart comptime conntrack coreboot coredump coreutils cpio cpufreq cpuid "
+        "cpuset crc32c crng crosscompile cryptsetup cscope csum ctype cubin currying "
+        "cutover cwd dcache dconf dentrycache devfs devicetree devlink devmem devpts "
+        "devtmpfs dfu dhclient diffstat dmabuf dmcache dmcrypt dmintegrity dmloop "
+        "dmraid dmsnap dmthin dmverity dnscrypt dnsmasq dnssec doas dpdk dracut "
+        "dmesg drmkms dsdt dtraceable dualboot dumpcap duplicity dwz dyld dynalink "
+        "e2fsck earlyoom ebtables eccram ecdh ed25519 ed448 edac edid efibootmgr "
+        "efistub efivars elfutils emmc enodev enomem epollwait erofs esxi ethtool "
+        "evdev execve exfat ext2 ext3 f2fs fadvise fail2ban fanotify fastboot fat32 "
+        "faulty fcntl fdinfo fdpass fdt fiemap filecap filesys fimap findmnt firejail "
+        "firecracker flatpak flock fls fmac fnmatch fontconfig forkbomb fpu fscrypt "
+        "fsnotify fstab fsverity ftrace fullcone fuse3 futex2 fwupd gdbserver "
+        "geninitrd genl getdents getent getopts getrandom getrlimit gic gitignore "
+        "gitmodules gitsign glsl glxinfo gmp gnupg gnutls gobject gperf gpgme "
+        "gpiochip gprof2dot gptfdisk grsecurity gsettings gstreamer gtk4 gvisor"
+    ),
+    "myth": (
+        "abraxas acheron actaeon admetus adonis adrastus aeacus aeetes aegeus aegir "
+        "aegisthus aeneas aeolus aesculapius agamemnon aglaea agrona ahriman ahura "
+        "ajax alcestis alcmene alcyone alecto alfheim aloadae althaea amalthea "
+        "amaterasu amazons ambrosia amphion amphitrite amun ananke anchises andromache "
+        "andromeda angra angurboda anshar antaeus anteros antigone antiope anunnaki "
+        "aodh apate apep aphrodite apis apophis apsu aradia aranyani arcadia arethusa "
+        "argonauts ariadne arion aristaeus arjuna artio asclepius asherah asmodeus "
+        "asphodel astarte asteria asterion astraeus astyanax atalanta ate atreus "
+        "attis atum audhumla augeas aulis autolycus auxo aventine avernus azrael "
+        "bacchus badb bahamut balor banba barghest bastet bau belenos belial belisama "
+        "bellerophon bellona bendis beowulf bergelmir bes bhairava bia bifrost "
+        "bilskirnir blodeuwedd boann bodhisattva boggart bor bragi brahma bran "
+        "branwen bres briareus brigid briseis brisingamen brontes browny brynhildr "
+        "buraq busiris cabiri cacus caduceus caeneus calchas calliope callisto "
+        "calydonian camenae camilla camulus canopus capaneus carmenta carpo castalia "
+        "castor cecrops celaeno celeus cenarius cepheus cephalus ceridwen cernunnos "
+        "ceto ceyx chalciope chaosium charites chiron chloris chrysaor chryseis "
+        "chryses chthonius cicones cimber cimmeria cinyras clio clymene clytemnestra "
+        "clytie coeus colchis comus concordia consus copreus corcyra core coronis "
+        "corybantes cottus cranae cratus creon cretheus creusa crius croesus cronia "
+        "ctesiphon cuchulainn cupido curetes cybele cycnus cyllene cymopoleia cyrene"
+    ),
+    "nature": (
+        "abalone absinthe acanthus aconite actinolite adamantine adularia aegirine "
+        "agapanthus agaric ageratum ailanthus alabastrine albatross albicore albite "
+        "alchemilla alcyonarian aldermanic aleurite alexandrite alfafa alfilaria "
+        "alkali alkanet allspice alluvion almandine alstroemeria alumroot alyssum "
+        "amaranth amaryllis amazonite amblygonite ambrette amelanchier amethystine "
+        "ammonite ampelopsis amphibole amygdaloid anatase anchusa andalusite andesite "
+        "andromeda angelica anglesite anhydrite aniseed ankerite annatto anorthite "
+        "anorthosite anticlinal antimony apatite apophyllite aquilegia aquamarine "
+        "aragonite araucaria arborvitae arbutus arctostaphylos areca arenaceous "
+        "argemone argentite argillite argonaut arisaema aristolochia armeria arnica "
+        "aroid arrowroot arrowsedge arsenopyrite artemisia arum asafetida asarabacca "
+        "asbestiform asclepias ashlar asphodel aspidistra asplenium astilbe astragalus "
+        "atacamite athel atriplex aubrietia aucuba augite auricula auriferous "
+        "aventurine avens avocet axinite azurite babassu baccharis baddeleyite "
+        "bajada baldcypress baldmoney balsamroot bamboo baneberry banksia banyan "
+        "baobab barberry barite barkcloth barleycorn barnacle barramundi basaltic "
+        "basanite basilisk basswood bastnaesite bathymetry bauxite bayberry bdellium "
+        "beakmoss bearberry beargrass beebalm beechwood begonia belemnite bellflower "
+        "bellwort benitoite bentonite benzoin berberis bergamot bermudagrass beryllonite "
+        "betony betula bignonia bilberry bindweed bioherm biotite birchbark birdseye "
+        "birthwort bismuthinite bistort bittersweet bittern blackhaw blackthorn "
+        "bladderwort bluestem bluestone bloodroot bloodstone bloodwood bluebell "
+        "blueberry bluebonnet bluefish bluegill bluejay bluethroat bogbean bogmoss"
+    ),
+    "romaji": (
+        "abura ageha aikido aishiteru ajisai akane akatsuki akebono akira amagumo "
+        "amanojaku amateru amatsukaze amefuri ametsuchi anata anju anko aogumo "
+        "aoharu aokigahara aozora arare arigatou asagao asagiri asakusa asanagi "
+        "ashikaga ashura atarashii atsumori aware ayakashii ayano azuma bakemono "
+        "bakufu banzai benibara benitsubaki biwa bokken bonbori bonsai bushido "
+        "byoudou chado chigiri chihaya chikara chikuzen chirimen chise chiyoda "
+        "choucho chuuou daibutsu daidai daimyo daisen dango daruma dengaku dororo "
+        "doshisha ebisu edokko eien eikou emaki enishi enma enoki ensou erabi "
+        "fubukii fudo fugetsu fujin fujisan fujitsubo fukagawa fukurokuju fumiko "
+        "funaoka furin furinkazan furoshiki fusuma futaba futari futon fuuga fuujin "
+        "fuurin fuusetsu fuyuki gagaku gaiden gaki gakusei gamera garasu geisha "
+        "gekka gekkou genbu gendai genkai genki genroku gensou geta gion gohei "
+        "gokuraku gomoku gorou gouki guuji gyokuro habaki hachiman hadou hagi "
+        "haibara haikara hakama hakodate hakone hakuba hakuchou hakuro hakuryu "
+        "hakuun hamaguri hanafuda hanami hanamizuki hanamura hanazono hannya "
+        "haori harakiri harinezumi harugasumi harukaze haruno harusame hashi "
+        "hasu hatamoto hatsuhi hatsukoi hatsune hatsuyuki hayabusa hayashi hazuki "
+        "heian heike hibachi hibari hidamari hideo higashi higan higanbana hiiragi "
+        "hikage hikawa hikoboshi himawari himeji himiko hinagiku hinoki hiragana "
+        "hirameki hiroki hiromi hiroshi hisagi hisashi hisoka hisui hitachi hitodama "
+        "hitomi hitotsu hiyori hojo hokage hokori hokuto homare honmaru honoka "
+        "honoo horai hoshikuzu hoshizora hotarubi hotoke houou hyakki hyakuya "
+        "hyouga ibara ibuki ichiban ichika ichimatsu ichirin ichiro idaten igarashi"
+    ),
+}
+
+
 def get_base_words(category_id: str) -> Tuple[List[str], str]:
     cat = category_id.strip().lower()
     if cat == "all":
@@ -361,9 +660,10 @@ def get_base_words(category_id: str) -> Tuple[List[str], str]:
         return _read_full_dict(), ""
     if cat not in _PACKS:
         return [], f"unknown dictionary category: {category_id}"
+    raw_text = _PACKS[cat] + " " + _RARE_ADDITIONS.get(cat, "")
     seen = set()
     out: List[str] = []
-    for token in _PACKS[cat].split():
+    for token in raw_text.split():
         ok, clean, _ = validate_username(token)
         if ok and clean not in seen:
             seen.add(clean)
@@ -371,17 +671,28 @@ def get_base_words(category_id: str) -> Tuple[List[str], str]:
     return out, ""
 
 
-def get_dictionary_stats() -> List[Dict[str, object]]:
+def get_dictionary_stats(skip_burned: bool = True) -> List[Dict[str, object]]:
+    from core.cache import get_blocked_set
+    blocked = get_blocked_set(include_taken=True, include_available=True)
+    if skip_burned:
+        blocked = blocked | BURNED_EXACT_WORDS
     rows: List[Dict[str, object]] = []
     for cat in DICT_CATEGORIES:
         cid = cat["id"]
         if cid == "all":
             cached = is_full_dict_cached()
-            cnt = len(_read_full_dict()) if cached else 370105
-            rows.append({**cat, "count": cnt, "cached": cached})
+            if cached:
+                words = _read_full_dict()
+                cnt = len(words)
+                rem = sum(1 for w in words if w not in blocked)
+            else:
+                cnt = 370105
+                rem = 370105
+            rows.append({**cat, "count": cnt, "remaining": rem, "cached": cached})
         else:
             words, _ = get_base_words(cid)
-            rows.append({**cat, "count": len(words), "cached": True})
+            rem = sum(1 for w in words if w not in blocked)
+            rows.append({**cat, "count": len(words), "remaining": rem, "cached": True})
     return rows
 
 
@@ -392,8 +703,10 @@ def get_dictionary_candidates(
     max_len: int = 32,
     variant_mode: str = "exact",
     shuffle: bool = True,
+    ignore_taken: bool = False,
+    skip_burned: bool = True,
 ) -> Tuple[List[str], int, int, str, str]:
-    """Return (candidates, total_pool, remaining_unchecked, profile_key, error)."""
+    from core.cache import get_blocked_set
     base, err = get_base_words(category_id)
     if err:
         return [], 0, 0, "", err
@@ -407,8 +720,10 @@ def get_dictionary_candidates(
     pool = apply_word_variants(filtered, variant_mode)
     var_slug = "" if variant_mode == "exact" else f"_{variant_mode}"
     profile_key = f"dict_{category_id}{var_slug}"
-    already = load_checked_history(profile_key)
-    remaining = [u for u in pool if u not in already]
+    blocked = get_blocked_set(include_taken=not ignore_taken, include_available=True)
+    if skip_burned and variant_mode == "exact":
+        blocked = blocked | BURNED_EXACT_WORDS
+    remaining = [u for u in pool if u not in blocked]
     if not remaining:
         return [], len(pool), 0, profile_key, ""
 

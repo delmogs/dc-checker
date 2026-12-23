@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 """
-dc-checker v0.5.0-beta - High-throughput Discord username checker.
+dc-checker v0.6.0-beta - High-throughput Discord username checker.
 Dual interface: sleek Rich Terminal UI + zero-dependency localhost Desktop GUI.
-Engine: curl_cffi (Chrome TLS/HTTP2) + uvloop + English dictionaries + pattern/length scanners.
+Engine: curl_cffi (Chrome TLS/HTTP2) + uvloop + Global SQLite Taken Cache + English dictionaries.
 """
 
 import argparse
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional, Set
+from typing import List, Optional
 
+from core.cache import get_cache_counts, reset_taken
 from core.config import VERSION, ensure_dirs, load_config
 from core.dictionaries import get_category_meta, get_dictionary_candidates
 from core.engine import BatchMeta
 from core.generators import (
     VARIANT_MODES,
+    filter_specific_usernames,
     generate_candidates,
     generate_pattern_candidates,
     load_checked_history,
@@ -27,6 +29,7 @@ from core.generators import (
 from ui.gui import launch_gui
 from ui.tui import (
     C_ERR,
+    C_OK,
     C_WARN,
     console,
     execute_batch_tui,
@@ -48,6 +51,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-len", type=int, default=2, help="Minimum word length for --dict")
     p.add_argument("--max-len", type=int, default=32, help="Maximum word length for --dict")
     p.add_argument("--variant", default="exact", help="Word variant for --dict: exact, suffix_underscore, prefix_underscore, suffix_dot, clean_mix")
+    p.add_argument("--include-burned", action="store_true", help="Include ultra-common burned words on exact dictionary scans")
 
     p.add_argument("--check", help="Comma-separated specific usernames to check")
     p.add_argument("--pattern", help="Pattern mask (e.g. KVKV, KVCKV, KVK_, L.LL)")
@@ -61,10 +65,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--burst", type=int, help="Override HTTP/2 checks per IP before rotating (1-15)")
     p.add_argument("--max-mb", type=float, dest="max_mb", help="Hard proxy bandwidth cap in MB")
     p.add_argument("--direct", action="store_true", help="Bypass proxy for this single run")
+    p.add_argument("--force", action="store_true", help="Re-check usernames even if already cached as taken")
+    p.add_argument("--reset-taken", action="store_true", help="Reset ALL cached taken usernames and exit")
+    p.add_argument("--reset-taken-days", type=float, dest="reset_taken_days", help="Reset cached taken usernames older than N days and exit")
     return p
 
 
 def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
+    if args.reset_taken:
+        removed = reset_taken(None)
+        console.print(f"[{C_OK}]reset {removed:,} cached taken username(s)[/{C_OK}]")
+        return True
+
+    if args.reset_taken_days is not None:
+        removed = reset_taken(args.reset_taken_days)
+        left = get_cache_counts()["taken"]
+        console.print(f"[{C_OK}]reset {removed:,} taken username(s) older than {args.reset_taken_days:g}d ({left:,} still cached)[/{C_OK}]")
+        return True
+
     proxy_mode = "none" if args.direct else cfg.get("proxy_mode", "none")
 
     if args.watch:
@@ -96,12 +114,14 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
             max_len=args.max_len,
             variant_mode=args.variant,
             shuffle=True,
+            ignore_taken=args.force,
+            skip_burned=not args.include_burned,
         )
         if err:
             console.print(f"[{C_ERR}]{err}[/{C_ERR}]")
             return True
         if not candidates or rem <= 0:
-            console.print(f"[{C_WARN}]no unchecked words remaining for {cat_id}[/{C_WARN}]")
+            console.print(f"[{C_WARN}]0 unchecked words left for {cat_id} (try --variant clean_mix, --force, or --reset-taken)[/{C_WARN}]")
             return True
         cat_meta = get_category_meta(cat_id)
         cat_name = cat_meta["name"] if cat_meta else cat_id
@@ -109,16 +129,14 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
         meta = BatchMeta(f"Dictionary ({cat_name})", f"{var_lbl} • {args.min_len}-{args.max_len}ch", pkey, len(candidates), proxy_mode, False)
 
     elif args.check:
-        seen: Set[str] = set()
-        for p in args.check.split(","):
-            if not p.strip():
-                continue
-            ok, clean, err = validate_username(p)
-            if ok and clean not in seen:
-                seen.add(clean)
-                candidates.append(clean)
-            elif not ok:
-                console.print(f"[{C_ERR}]skip {p.strip()}: {err}[/{C_ERR}]")
+        raw_parts = [p.strip() for p in args.check.split(",") if p.strip()]
+        candidates, skipped_taken, skipped_invalid = filter_specific_usernames(raw_parts, force_recheck=args.force)
+        for bad_u, reason in skipped_invalid:
+            console.print(f"[{C_ERR}]skip {bad_u}: {reason}[/{C_ERR}]")
+        if skipped_taken:
+            preview = ", ".join(skipped_taken[:6])
+            more = f" +{len(skipped_taken) - 6} more" if len(skipped_taken) > 6 else ""
+            console.print(f"[{C_WARN}]skipped {len(skipped_taken)} already-taken ({preview}{more}) — pass --force to re-check[/{C_WARN}]")
         if not candidates:
             return True
         meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", len(candidates), proxy_mode, True)
@@ -130,7 +148,7 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
             return True
         safe_mask = re.sub(r"[^A-Za-z0-9_.-]+", "", args.pattern)
         pkey = f"pattern_{safe_mask}"
-        already = load_checked_history(pkey)
+        already = load_checked_history(pkey, include_taken=not args.force)
         count = max(1, int(args.count or 25))
         candidates, _, _ = generate_pattern_candidates(slots, count, already)
         if not candidates:
@@ -149,7 +167,7 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
             return True
         charset, charset_label, charset_slug = parsed_cs
         pkey = f"{length}char_{charset_slug}"
-        already = load_checked_history(pkey)
+        already = load_checked_history(pkey, include_taken=not args.force)
         count = max(1, int(args.count or 25))
         candidates, _, _ = generate_candidates(length, charset, count, already)
         if not candidates:
@@ -163,7 +181,7 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
             console.print(f"[{C_ERR}]file not found: {path}[/{C_ERR}]")
             return True
         valid_pool, _, pkey = load_wordlist_file(path)
-        already = load_checked_history(pkey)
+        already = load_checked_history(pkey, include_taken=not args.force)
         remaining = [u for u in valid_pool if u not in already]
         if not remaining:
             console.print(f"[{C_WARN}]no unchecked names left in {path.name}[/{C_WARN}]")

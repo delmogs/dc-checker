@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
-VERSION = "0.5.0-beta"
+VERSION = "0.6.0-beta"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -52,6 +52,7 @@ def invalidate_stats_cache() -> None:
 
 def get_cached_stats() -> Tuple[int, int, int]:
     if _STATS_CACHE["dirty"]:
+        from core.cache import get_cache_counts
         files = sorted(RESULTS_DIR.glob("*.txt"))
         total_hits = 0
         for f in files:
@@ -59,13 +60,10 @@ def get_cached_stats() -> Tuple[int, int, int]:
                 s = line.strip()
                 if s and not s.startswith("#"):
                     total_hits += 1
-        total_checked = 0
-        for f in HISTORY_DIR.glob("*.checked"):
-            with f.open("rb") as fh:
-                total_checked += fh.read().count(b"\n")
+        counts = get_cache_counts()
         _STATS_CACHE["files"] = len(files)
         _STATS_CACHE["hits"] = total_hits
-        _STATS_CACHE["checked"] = total_checked
+        _STATS_CACHE["checked"] = counts["total"]
         _STATS_CACHE["dirty"] = False
     return _STATS_CACHE["files"], _STATS_CACHE["hits"], _STATS_CACHE["checked"]
 

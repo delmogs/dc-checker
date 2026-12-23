@@ -374,30 +374,61 @@ def load_wordlist_file(path: Path) -> Tuple[List[str], int, str]:
     return valid_pool, skipped_invalid, profile_key
 
 
-def load_checked_history(profile_key: str) -> Set[str]:
-    path = HISTORY_DIR / f"{profile_key}.checked"
-    if not path.exists():
-        return set()
-    return {
-        line.strip().lower()
-        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()
-        if line.strip()
-    }
+def count_blocked_for_length(length: int, charset: str, blocked: Set[str]) -> int:
+    cset = set(charset)
+    return sum(1 for u in blocked if len(u) == length and all(c in cset for c in u))
+
+
+def count_blocked_for_pattern(slots: List[str], blocked: Set[str]) -> int:
+    n = len(slots)
+    slot_sets = [set(s) for s in slots]
+    return sum(
+        1 for u in blocked
+        if len(u) == n and all(u[i] in slot_sets[i] for i in range(n))
+    )
+
+
+def filter_specific_usernames(
+    raw_names: List[str], force_recheck: bool = False
+) -> Tuple[List[str], List[str], List[Tuple[str, str]]]:
+    from core.cache import get_invalid_set, get_taken_set
+    taken_set = set() if force_recheck else get_taken_set()
+    invalid_set = get_invalid_set()
+    to_check: List[str] = []
+    skipped_taken: List[str] = []
+    skipped_invalid: List[Tuple[str, str]] = []
+    seen: Set[str] = set()
+    for raw in raw_names:
+        s = raw.strip()
+        if not s:
+            continue
+        ok, clean, err = validate_username(s)
+        if not ok:
+            skipped_invalid.append((s, err))
+            continue
+        if clean in seen:
+            continue
+        seen.add(clean)
+        if clean in invalid_set:
+            skipped_invalid.append((clean, "previously rejected by Discord"))
+            continue
+        if clean in taken_set:
+            skipped_taken.append(clean)
+            continue
+        to_check.append(clean)
+    return to_check, skipped_taken, skipped_invalid
+
+
+def load_checked_history(profile_key: str = "", include_taken: bool = True) -> Set[str]:
+    from core.cache import get_blocked_set
+    return get_blocked_set(include_taken=include_taken, include_available=True)
 
 
 def append_checked_history(profile_key: str, usernames: List[str]) -> None:
-    if not usernames:
-        return
-    path = HISTORY_DIR / f"{profile_key}.checked"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write("\n".join(usernames) + "\n")
-    invalidate_stats_cache()
+    from core.cache import record_batch
+    record_batch([(u, "taken") for u in usernames], source=profile_key)
 
 
 def clear_checked_history() -> int:
-    removed = 0
-    for f in HISTORY_DIR.glob("*.checked"):
-        f.unlink(missing_ok=True)
-        removed += 1
-    invalidate_stats_cache()
-    return removed
+    from core.cache import clear_all_cache
+    return clear_all_cache()

@@ -24,6 +24,7 @@ from rich.table import Table
 from rich.text import Text
 from urllib.parse import quote
 
+from core.cache import clear_all_cache, get_cache_counts, reset_taken
 from core.config import (
     RESULTS_DIR,
     VERSION,
@@ -65,7 +66,10 @@ from core.generators import (
     PATTERN_PRESETS,
     VARIANT_MODES,
     clear_checked_history,
+    count_blocked_for_length,
+    count_blocked_for_pattern,
     count_pattern_combinations,
+    filter_specific_usernames,
     generate_candidates,
     generate_pattern_candidates,
     load_checked_history,
@@ -143,10 +147,11 @@ def render_header(cfg: Dict[str, Any]) -> None:
     grid.add_row("engine", " + ".join(eng_bits))
     grid.add_row("proxy", proxy_val)
     grid.add_row("webhook", wh_val)
+    taken_cached = get_cache_counts()["taken"]
     grid.add_row(
         "vault",
         f"[bold white]{saved_hits:,}[/bold white] [{C_MUTED}]hits across[/{C_MUTED}] "
-        f"[bold white]{file_count}[/bold white] [{C_MUTED}]files  •  {hist_total:,} checked[/{C_MUTED}]",
+        f"[bold white]{file_count}[/bold white] [{C_MUTED}]files  •  {taken_cached:,} taken cached[/{C_MUTED}]",
     )
 
     console.print(
@@ -447,11 +452,13 @@ def prompt_dictionary(proxy_mode: str) -> Optional[Tuple[List[str], BatchMeta]]:
     tbl = Table(box=box.SIMPLE, show_header=True, header_style=C_MUTED, width=w - 4, show_edge=False)
     tbl.add_column("key", style=f"bold {C_ACCENT}", width=4)
     tbl.add_column("category", style="bold white", width=26)
-    tbl.add_column("words", style=C_OK, justify="right", width=9)
+    tbl.add_column("left / total", style=C_OK, justify="right", width=15)
     tbl.add_column("notes", style=C_MUTED)
     for idx, row in enumerate(stats, 1):
         cnt = int(row["count"])
-        tbl.add_row(str(idx), str(row["name"]), f"{cnt:,}", str(row["desc"]))
+        rem = int(row.get("remaining", cnt))
+        col = C_OK if rem > 0 else C_MUTED
+        tbl.add_row(str(idx), str(row["name"]), f"[{col}]{rem:,}[/{col}] [{C_MUTED}]/ {cnt:,}[/{C_MUTED}]", str(row["desc"]))
 
     console.print(
         Panel(
@@ -759,7 +766,9 @@ def settings_menu(cfg: Dict[str, Any]) -> None:
         mtbl.add_row("9", f"Toggle smart double-verify (currently {dv})")
         mtbl.add_row("i", f"Toggle instant webhook ping per hit (currently {ih})")
         mtbl.add_row("u", f"Set default startup UI (ask / tui / gui — now {ui_pref})")
-        mtbl.add_row("0", "Clear checked history")
+        mtbl.add_row("t", "Reset ALL taken usernames (re-check for drops)")
+        mtbl.add_row("o", "Reset taken usernames older than X days")
+        mtbl.add_row("0", "Clear ENTIRE cache (taken + invalid)")
         mtbl.add_row("b", f"[{C_MUTED}]back[/{C_MUTED}]")
         console.print(Panel(mtbl, border_style=C_BORDER, box=box.ROUNDED, width=w, padding=(0, 1)))
 
@@ -942,11 +951,28 @@ def settings_menu(cfg: Dict[str, Any]) -> None:
                 save_config(cfg)
                 console.print(f"[{C_OK}]startup UI set to {u_map[u_pick]}[/{C_OK}]")
             pause()
-        elif choice == "0":
-            confirm = console.input(f"[{C_WARN}]clear all checked history files? (y/N): [/{C_WARN}]").strip().lower()
+        elif choice == "t":
+            tk_now = get_cache_counts()["taken"]
+            confirm = console.input(f"[{C_WARN}]reset all {tk_now:,} cached taken usernames? (y/N): [/{C_WARN}]").strip().lower()
             if confirm == "y":
-                removed = clear_checked_history()
-                console.print(f"[{C_OK}]cleared {removed} file(s)[/{C_OK}]")
+                removed = reset_taken(None)
+                console.print(f"[{C_OK}]unlocked {removed:,} taken username(s)[/{C_OK}]")
+            pause()
+        elif choice == "o":
+            raw_d = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] reset taken older than how many days (e.g. 7): ").strip()
+            try:
+                days = float(raw_d)
+                if days > 0:
+                    removed = reset_taken(days)
+                    console.print(f"[{C_OK}]unlocked {removed:,} taken username(s) older than {days:g}d[/{C_OK}]")
+            except ValueError:
+                console.print(f"[{C_ERR}]enter a positive number[/{C_ERR}]")
+            pause()
+        elif choice == "0":
+            confirm = console.input(f"[{C_WARN}]clear ALL cached taken and invalid usernames? (y/N): [/{C_WARN}]").strip().lower()
+            if confirm == "y":
+                removed = clear_all_cache()
+                console.print(f"[{C_OK}]cleared {removed:,} cached entries[/{C_OK}]")
             pause()
         elif choice in ("b", "back", "q", ""):
             return
@@ -1071,17 +1097,16 @@ def run_tui(cfg: Dict[str, Any]) -> str:
             raw_names = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] username(s) (comma-separated): ").strip()
             if not raw_names:
                 continue
-            seen: Set[str] = set()
-            for part in raw_names.split(","):
-                pc = part.strip()
-                if not pc:
-                    continue
-                ok, clean, err = validate_username(pc)
-                if not ok:
-                    console.print(f"  [{C_ERR}]skip {pc}: {err}[/{C_ERR}]")
-                elif clean not in seen:
-                    seen.add(clean)
-                    candidates.append(clean)
+            raw_parts = [p.strip() for p in raw_names.split(",") if p.strip()]
+            candidates, skipped_taken, skipped_invalid = filter_specific_usernames(raw_parts, force_recheck=False)
+            for bad_u, err in skipped_invalid:
+                console.print(f"  [{C_ERR}]skip {bad_u}: {err}[/{C_ERR}]")
+            if skipped_taken:
+                preview_tk = ", ".join(skipped_taken[:6])
+                console.print(f"  [{C_WARN}]skipped {len(skipped_taken)} already-taken: {preview_tk}[/{C_WARN}]")
+                rechk = console.input(f"  [{C_MUTED}]re-check already-taken anyway? (y/N): [/{C_MUTED}]").strip().lower()
+                if rechk == "y":
+                    candidates.extend(skipped_taken)
             if not candidates:
                 pause()
                 continue
@@ -1095,12 +1120,13 @@ def run_tui(cfg: Dict[str, Any]) -> str:
             profile_key = f"pattern_{safe_mask}"
             already = load_checked_history(profile_key)
             total_possible = count_pattern_combinations(slots)
-            remaining = max(0, total_possible - len(already))
+            matched_n = count_blocked_for_pattern(slots, already)
+            remaining = max(0, total_possible - matched_n)
             if remaining <= 0:
                 console.print(f"[{C_WARN}]all {total_possible:,} combinations for {mask} already checked[/{C_WARN}]")
                 pause()
                 continue
-            count = prompt_count(remaining, total_possible, len(already), proxy_mode)
+            count = prompt_count(remaining, total_possible, matched_n, proxy_mode)
             candidates, _, _ = generate_pattern_candidates(slots, count, already)
             if not candidates:
                 pause()
@@ -1129,12 +1155,13 @@ def run_tui(cfg: Dict[str, Any]) -> str:
             profile_key = f"{length}char_{charset_slug}"
             already = load_checked_history(profile_key)
             total_possible = max_valid_combinations(length, charset)
-            remaining = max(0, total_possible - len(already))
+            matched_n = count_blocked_for_length(length, charset, already)
+            remaining = max(0, total_possible - matched_n)
             if remaining <= 0:
                 console.print(f"[{C_WARN}]all {total_possible:,} combinations already checked[/{C_WARN}]")
                 pause()
                 continue
-            count = prompt_count(remaining, total_possible, len(already), proxy_mode)
+            count = prompt_count(remaining, total_possible, matched_n, proxy_mode)
             candidates, _, _ = generate_candidates(length, charset, count, already)
             if not candidates:
                 pause()

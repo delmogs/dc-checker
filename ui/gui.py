@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlparse
 
+from core.cache import clear_all_cache, get_cache_counts, reset_taken
 from core.config import (
     RESULTS_DIR,
     VERSION,
@@ -56,6 +57,7 @@ from core.generators import (
     PATTERN_PRESETS,
     VARIANT_MODES,
     clear_checked_history,
+    filter_specific_usernames,
     generate_candidates,
     generate_pattern_candidates,
     load_checked_history,
@@ -169,7 +171,7 @@ class JobManager:
                         "charset_label": meta.charset_label,
                         "profile_key": meta.profile_key,
                         "proxy_mode": meta.proxy_mode,
-                        "done": len(candidates),
+                        "done": res.completed_count or len(res.checked_ok),
                         "total": len(candidates),
                         "checked": len(res.checked_ok),
                         "available": len(res.available),
@@ -576,6 +578,7 @@ th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: upp
   <div class="sidebar-foot">
     <div class="pill"><span class="dot" id="proxyDot"></span><span id="proxyPill">direct</span></div>
     <div id="engineFoot">engine: loading</div>
+    <div id="cacheFoot">taken cache: 0</div>
     <button class="btn" id="shutdownBtn" style="margin-top:4px;font-size:12px;">Quit Server</button>
   </div>
 </aside>
@@ -646,6 +649,8 @@ th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: upp
           <div class="field"><label>Batch Count (0 = all unchecked)</label><input type="number" id="wCount" value="500" min="0" max="100000" /></div>
         </div>
 
+        <label class="chk"><input type="checkbox" id="skipBurned" checked /> Skip burned common words (exact dictionary)</label>
+        <label class="chk"><input type="checkbox" id="ignoreTaken" /> Re-check already-taken usernames (ignore taken cache)</label>
         <label class="chk"><input type="checkbox" id="forceDirect" /> Bypass proxy for this batch (direct IP)</label>
         <div class="btn-row">
           <button class="btn primary" id="startScanBtn">Start Scan</button>
@@ -787,7 +792,17 @@ th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: upp
         <label class="chk"><input type="checkbox" id="cfgInstantWh" /> Send instant Discord webhook ping per hit</label>
         <div class="btn-row">
           <button class="btn primary" id="saveCfgBtn">Save Settings</button>
-          <button class="btn danger" id="clearHistBtn">Clear Checked History</button>
+        </div>
+        <div class="card-title" style="margin-top:16px;">Global Taken Cache (<span id="cfgCacheStats">0 taken</span>)</div>
+        <div class="row">
+          <div class="field"><label>Reset Taken Older Than (days)</label><input type="number" id="resetDays" value="7" min="1" step="1" /></div>
+          <div class="field" style="display:flex;align-items:flex-end;">
+            <button class="btn" id="resetOldTakenBtn" style="width:100%;">Reset Old Takens</button>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:4px;">
+          <button class="btn danger" id="resetAllTakenBtn">Reset ALL Takens</button>
+          <button class="btn danger" id="clearHistBtn">Clear All Cache</button>
         </div>
       </div>
     </div>
@@ -894,6 +909,8 @@ function renderScanState(s, fromBootstrap = false) {
     });
   } else if (running) {
     $("liveHits").innerHTML = `<span class="muted">Scanning for available hits...</span>`;
+  } else {
+    $("liveHits").innerHTML = `<span class="muted">No available hits in this batch.</span>`;
   }
 
   if (s.recent_events && s.recent_events.length) {
@@ -926,6 +943,10 @@ async function bootstrap() {
   $("verText").textContent = `v${d.version}`;
   $("engineFoot").textContent = `engine: ${d.engine}`;
   $("navHits").textContent = d.vault.hits.toLocaleString();
+  if (d.cache) {
+    $("cacheFoot").textContent = `taken cache: ${d.cache.taken.toLocaleString()}`;
+    $("cfgCacheStats").textContent = `${d.cache.taken.toLocaleString()} taken • ${d.cache.invalid.toLocaleString()} invalid`;
+  }
 
   const pm = d.config.proxy_mode;
   $("proxyDot").className = "dot " + (pm === "none" ? "warn" : "ok");
@@ -936,7 +957,9 @@ async function bootstrap() {
   d.dictionaries.forEach((cat) => {
     const card = document.createElement("div");
     card.className = "dict-card" + (cat.id === selectedDict ? " active" : "");
-    card.innerHTML = `<div class="d-top"><span>${cat.name}</span><span class="d-cnt">${cat.count.toLocaleString()}</span></div><div class="d-desc">${cat.desc}</div>`;
+    const rem = typeof cat.remaining === "number" ? cat.remaining : cat.count;
+    const cntCol = rem > 0 ? "var(--ok)" : "var(--muted)";
+    card.innerHTML = `<div class="d-top"><span>${cat.name}</span><span class="d-cnt" style="color:${cntCol};">${rem.toLocaleString()} / ${cat.count.toLocaleString()}</span></div><div class="d-desc">${cat.desc}</div>`;
     card.onclick = () => {
       selectedDict = cat.id;
       document.querySelectorAll(".dict-card").forEach((c) => c.classList.remove("active"));
@@ -988,7 +1011,7 @@ async function bootstrap() {
 
 $("startScanBtn").onclick = async () => {
   try {
-    const payload = { mode: activeMode, force_direct: $("forceDirect").checked };
+    const payload = { mode: activeMode, force_direct: $("forceDirect").checked, ignore_taken: $("ignoreTaken").checked, skip_burned: $("skipBurned").checked };
     if (activeMode === "dictionary") {
       payload.category = selectedDict;
       payload.min_len = parseInt($("dMin").value, 10) || 2;
@@ -1010,8 +1033,8 @@ $("startScanBtn").onclick = async () => {
     }
     $("liveHits").innerHTML = `<span class="muted">Starting scan...</span>`;
     $("liveEvents").textContent = "Initializing workers...";
-    await api("/api/scan/start", { method: "POST", body: JSON.stringify(payload) });
-    toast("Scan started");
+    const r = await api("/api/scan/start", { method: "POST", body: JSON.stringify(payload) });
+    toast(r.skipped_taken ? `Started (${r.count.toLocaleString()} queued, skipped ${r.skipped_taken} taken)` : `Scan started (${r.count.toLocaleString()} queued)`);
   } catch (e) {
     toast(e.message);
   }
@@ -1172,9 +1195,22 @@ $("cacheDictBtn").onclick = async () => {
   }
 };
 
+$("resetAllTakenBtn").onclick = async () => {
+  const r = await api("/api/cache/reset-taken", { method: "POST", body: JSON.stringify({ days: null }) });
+  toast(`Reset ${r.removed.toLocaleString()} taken username(s)`);
+  bootstrap();
+};
+
+$("resetOldTakenBtn").onclick = async () => {
+  const days = parseFloat($("resetDays").value) || 7;
+  const r = await api("/api/cache/reset-taken", { method: "POST", body: JSON.stringify({ days }) });
+  toast(`Reset ${r.removed.toLocaleString()} taken older than ${days}d`);
+  bootstrap();
+};
+
 $("clearHistBtn").onclick = async () => {
   const r = await api("/api/history/clear", { method: "POST" });
-  toast(`Cleared ${r.removed} history file(s)`);
+  toast(`Cleared ${r.removed.toLocaleString()} cached entries`);
   bootstrap();
 };
 
@@ -1258,8 +1294,9 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                         "version": VERSION,
                         "engine": eng,
                         "vault": {"files": f_cnt, "hits": h_cnt, "checked": c_cnt},
-                        "dictionaries": get_dictionary_stats(),
-                        "variants": [{"id": k, "label": f"{v[0]} — {v[1]}"} for k, v in VARIANT_MODES.items()],
+                        "cache": get_cache_counts(),
+                        "dictionaries": get_dictionary_stats(skip_burned=True),
+                        "variants": [{"id": k, "label": v[0]} for k, v in VARIANT_MODES.items()],
                         "patterns": [{"mask": v[0], "desc": v[1]} for v in PATTERN_PRESETS.values()],
                         "wordlists": [f"wordlists/{f.name}" for f in sorted(WORDLISTS_DIR.glob("*.txt"))],
                         "config": {
@@ -1342,9 +1379,12 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                 cfg = load_config()
                 mode = str(body.get("mode", "")).strip().lower()
                 force_direct = bool(body.get("force_direct", False))
+                ignore_taken = bool(body.get("ignore_taken", False))
+                skip_burned = bool(body.get("skip_burned", True))
                 pm = "none" if force_direct else cfg.get("proxy_mode", "none")
 
                 candidates: List[str] = []
+                skipped_taken_n = 0
                 meta: Optional[BatchMeta] = None
 
                 if mode == "dictionary":
@@ -1354,13 +1394,20 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                     variant = str(body.get("variant", "exact"))
                     count = max(1, int(body.get("count", 200)))
                     candidates, _, rem, pkey, err = get_dictionary_candidates(
-                        cat_id, count, min_len=min_len, max_len=max_len, variant_mode=variant, shuffle=True
+                        cat_id,
+                        count,
+                        min_len=min_len,
+                        max_len=max_len,
+                        variant_mode=variant,
+                        shuffle=True,
+                        ignore_taken=ignore_taken,
+                        skip_burned=skip_burned,
                     )
                     if err:
                         self._send_json({"error": err}, HTTPStatus.BAD_REQUEST)
                         return
                     if not candidates or rem <= 0:
-                        self._send_json({"error": "No unchecked words remaining in this filter."}, HTTPStatus.BAD_REQUEST)
+                        self._send_json({"error": "0 unchecked words left here. Try Clean mix, uncheck Skip burned, or Reset Takens in Settings."}, HTTPStatus.BAD_REQUEST)
                         return
                     cat_meta = get_category_meta(cat_id)
                     cat_name = cat_meta["name"] if cat_meta else cat_id
@@ -1375,11 +1422,11 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                         return
                     safe_mask = re.sub(r"[^A-Za-z0-9_.-]+", "", mask)
                     pkey = f"pattern_{safe_mask}"
-                    already = load_checked_history(pkey)
+                    already = load_checked_history(pkey, include_taken=not ignore_taken)
                     count = max(1, int(body.get("count", 200)))
                     candidates, _, _ = generate_pattern_candidates(slots, count, already)
                     if not candidates:
-                        self._send_json({"error": "No unchecked candidates left for this pattern."}, HTTPStatus.BAD_REQUEST)
+                        self._send_json({"error": "0 unchecked candidates left (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
                         return
                     meta = BatchMeta(f"Pattern ({mask})", f"Mask {mask}", pkey, len(candidates), pm, False)
 
@@ -1394,26 +1441,24 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                         return
                     charset, charset_label, charset_slug = parsed_cs
                     pkey = f"{length}char_{charset_slug}"
-                    already = load_checked_history(pkey)
+                    already = load_checked_history(pkey, include_taken=not ignore_taken)
                     count = max(1, int(body.get("count", 200)))
                     candidates, _, _ = generate_candidates(length, charset, count, already)
                     if not candidates:
-                        self._send_json({"error": "No unchecked candidates left."}, HTTPStatus.BAD_REQUEST)
+                        self._send_json({"error": "0 unchecked candidates left (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
                         return
                     meta = BatchMeta(f"{length}-character", charset_label, pkey, len(candidates), pm, False)
 
                 elif mode == "specific":
                     raw_names = str(body.get("names", ""))
-                    seen: Set[str] = set()
-                    for part in re.split(r"[\n,]+", raw_names):
-                        if not part.strip():
-                            continue
-                        ok, clean, _ = validate_username(part)
-                        if ok and clean not in seen:
-                            seen.add(clean)
-                            candidates.append(clean)
+                    raw_parts = [p.strip() for p in re.split(r"[\n,]+", raw_names) if p.strip()]
+                    candidates, skipped_taken, _ = filter_specific_usernames(raw_parts, force_recheck=ignore_taken)
+                    skipped_taken_n = len(skipped_taken)
                     if not candidates:
-                        self._send_json({"error": "Enter at least one valid username."}, HTTPStatus.BAD_REQUEST)
+                        if skipped_taken_n > 0:
+                            self._send_json({"error": f"All {skipped_taken_n} username(s) are already in your Taken cache. Check Re-check already-taken to force."}, HTTPStatus.BAD_REQUEST)
+                        else:
+                            self._send_json({"error": "Enter at least one valid username."}, HTTPStatus.BAD_REQUEST)
                         return
                     meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", len(candidates), pm, True)
 
@@ -1426,10 +1471,10 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                         self._send_json({"error": f"Wordlist not found: {raw_path}"}, HTTPStatus.BAD_REQUEST)
                         return
                     valid_pool, _, pkey = load_wordlist_file(wpath)
-                    already = load_checked_history(pkey)
+                    already = load_checked_history(pkey, include_taken=not ignore_taken)
                     remaining = [u for u in valid_pool if u not in already]
                     if not remaining:
-                        self._send_json({"error": "No unchecked usernames left in wordlist."}, HTTPStatus.BAD_REQUEST)
+                        self._send_json({"error": "0 unchecked usernames left in wordlist (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
                         return
                     req_cnt = int(body.get("count", 0))
                     candidates = remaining if req_cnt <= 0 else remaining[:req_cnt]
@@ -1443,7 +1488,7 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                 if not ok:
                     self._send_json({"error": msg}, HTTPStatus.CONFLICT)
                     return
-                self._send_json({"ok": True, "count": len(candidates)})
+                self._send_json({"ok": True, "count": len(candidates), "skipped_taken": skipped_taken_n})
                 return
 
             if path == "/api/watch/start":
@@ -1525,9 +1570,16 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                 self._send_json({"ok": True, "message": msg, "count": cnt})
                 return
 
+            if path == "/api/cache/reset-taken":
+                days = body.get("days", None)
+                d_val = float(days) if days not in (None, "") else None
+                removed = reset_taken(older_than_days=d_val)
+                self._send_json({"ok": True, "removed": removed, "counts": get_cache_counts()})
+                return
+
             if path == "/api/history/clear":
-                removed = clear_checked_history()
-                self._send_json({"ok": True, "removed": removed})
+                removed = clear_all_cache()
+                self._send_json({"ok": True, "removed": removed, "counts": get_cache_counts()})
                 return
 
             if path.startswith("/api/results/") and path.endswith("/export"):
