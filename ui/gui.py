@@ -858,7 +858,7 @@ document.querySelectorAll("#tierFilter button").forEach((btn) => {
   });
 });
 
-function renderScanState(s) {
+function renderScanState(s, fromBootstrap = false) {
   if (!s || s.status === "idle") return;
   const running = s.status === "running";
   $("startScanBtn").disabled = running;
@@ -901,7 +901,7 @@ function renderScanState(s) {
   } else if (s.saved_file) {
     const wh = s.webhook ? ` • webhook: ${s.webhook}` : "";
     $("liveEvents").textContent = `Saved +${s.new_saved || 0} new (${s.total_saved || 0} total) to results/${s.saved_file}${wh}`;
-    bootstrap();
+    if (!fromBootstrap) bootstrap();
   }
 }
 
@@ -982,7 +982,7 @@ async function bootstrap() {
   $("cfgDoubleVerify").checked = Boolean(d.config.double_verify);
   $("cfgInstantWh").checked = Boolean(d.config.instant_hit_webhook);
 
-  renderScanState(d.scan_state);
+  renderScanState(d.scan_state, true);
   renderWatchState(d.watch_state);
 }
 
@@ -1550,18 +1550,33 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
 
 
 def _open_app_window(url: str) -> None:
-    for browser in ("chromium", "google-chrome", "brave", "brave-browser", "microsoft-edge"):
+    for browser in ("chromium", "google-chrome", "brave", "brave-browser", "vivaldi", "microsoft-edge"):
         exe = shutil.which(browser)
         if exe:
             try:
                 subprocess.Popen(
                     [exe, f"--app={url}", "--window-size=1180,760"],
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    start_new_session=True,
                 )
                 return
             except Exception:
                 pass
+    xdg = shutil.which("xdg-open")
+    if xdg:
+        try:
+            subprocess.Popen(
+                [xdg, url],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return
+        except Exception:
+            pass
     webbrowser.open(url)
 
 
