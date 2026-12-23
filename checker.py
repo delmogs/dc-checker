@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-dc-checker v3 - Minimal high-signal Discord username checker.
-Unauthenticated endpoint only (no Discord account token required).
+dc-checker v4 - High-throughput Discord username checker.
+Engine: curl_cffi (Chrome TLS/HTTP2 impersonation) + uvloop + HTTP/2 micro-burst rotation.
+Uses Discord unauthenticated endpoint only (no Discord account token required).
 """
 
+import argparse
 import asyncio
 import json
 import os
@@ -18,7 +20,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -39,6 +41,20 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
+try:
+    from curl_cffi.requests import AsyncSession as CurlAsyncSession
+    HAS_CURL_CFFI = True
+except Exception:
+    CurlAsyncSession = None
+    HAS_CURL_CFFI = False
+
+try:
+    import uvloop
+    HAS_UVLOOP = True
+except Exception:
+    uvloop = None
+    HAS_UVLOOP = False
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 PROXIES_FILE = BASE_DIR / "proxies.txt"
@@ -47,12 +63,15 @@ HISTORY_DIR = BASE_DIR / "history"
 WORDLISTS_DIR = BASE_DIR / "wordlists"
 
 DISCORD_ENDPOINT = "https://discord.com/api/v9/unique-username/username-attempt-unauthed"
-USER_AGENT = (
+FALLBACK_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 )
 
-# Tokyo Night palette - restrained, high contrast, zero clutter
+# Estimated TLS 1.3 + HTTP CONNECT handshake overhead per brand-new proxy tunnel (bytes)
+TLS_HANDSHAKE_EST_BYTES = 5600
+
+# Tokyo Night palette
 C_ACCENT = "#7AA2F7"
 C_OK = "#9ECE6A"
 C_WARN = "#E0AF68"
@@ -60,10 +79,13 @@ C_ERR = "#F7768E"
 C_MUTED = "#565F89"
 C_TEXT = "#C0CAF5"
 C_BORDER = "#3B4252"
+C_GOLD = "#F5C2E7"
 
 VALID_RE = re.compile(r"^[a-z0-9_.]+$")
 RESERVED_EXACT = {"everyone", "here"}
 WEBHOOK_HOSTS = {"discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com"}
+VOWELS = set("aeiou")
+CLEAN_CONSONANTS = "bcdfghklmnprstvz"
 
 CHARSET_OPTIONS = {
     "1": ("letters", "Letters (a-z)", "abcdefghijklmnopqrstuvwxyz", "26"),
@@ -73,6 +95,7 @@ CHARSET_OPTIONS = {
 }
 
 PATTERN_TOKENS = {
+    "K": CLEAN_CONSONANTS,
     "C": "bcdfghjklmnpqrstvwxyz",
     "V": "aeiou",
     "L": "abcdefghijklmnopqrstuvwxyz",
@@ -82,34 +105,69 @@ PATTERN_TOKENS = {
 }
 
 PATTERN_PRESETS = {
-    "1": ("CVCV", "4-char pronounceable (kavo, zemu)"),
-    "2": ("CVCCV", "5-char pronounceable (kalvo, mertu)"),
-    "3": ("CVC_", "4-char pronounceable + underscore (kav_)"),
-    "4": ("L.LL", "4-char dot split (k.va)"),
-    "5": ("LL_D", "4-char letters + _ + digit (ka_7)"),
+    "1": ("KVKV", "4-char clean pronounceable (kavo, nori, melo)"),
+    "2": ("KVCKV", "5-char clean brandable (kalvo, mertu, zento)"),
+    "3": ("KVK_", "4-char clean + underscore (kav_, nor_)"),
+    "4": ("L.LL", "4-char dot split (k.va, m.lo)"),
+    "5": ("LL_D", "4-char letters + _ + digit (ka_7, nx_4)"),
+    "6": ("CVCV", "4-char full consonant-vowel (11,025 pool)"),
 }
 
 DEFAULT_CONFIG = {
     "webhook_url": "",
     "proxy_mode": "none",  # none | gateway | list
     "gateway_url": "",
-    "concurrency_gateway": 10,
+    "concurrency_gateway": 15,
     "concurrency_list": 5,
+    "burst_per_ip": 3,
     "list_ip_delay": 1.6,
     "direct_delay": 1.8,
     "double_verify": True,
     "instant_hit_webhook": False,
+    "price_per_gb": 1.0,
+    "max_mb_per_batch": 0.0,
 }
 
 console = Console()
+_STATS_CACHE: Dict[str, Any] = {"dirty": True, "files": 0, "hits": 0, "checked": 0}
+
+
+def run_coro(coro: Any) -> Any:
+    if HAS_UVLOOP and uvloop is not None:
+        return uvloop.run(coro)
+    return asyncio.run(coro)
 
 
 def ui_width() -> int:
-    return max(66, min(console.width, 84))
+    return max(68, min(console.width, 86))
 
 
 def pause() -> None:
     console.input(f"\n[{C_MUTED}]press enter...[/{C_MUTED}]")
+
+
+def invalidate_stats_cache() -> None:
+    _STATS_CACHE["dirty"] = True
+
+
+def get_cached_stats() -> Tuple[int, int, int]:
+    if _STATS_CACHE["dirty"]:
+        files = sorted(RESULTS_DIR.glob("*.txt"))
+        total_hits = 0
+        for f in files:
+            for line in f.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    total_hits += 1
+        total_checked = 0
+        for f in HISTORY_DIR.glob("*.checked"):
+            with f.open("rb") as fh:
+                total_checked += fh.read().count(b"\n")
+        _STATS_CACHE["files"] = len(files)
+        _STATS_CACHE["hits"] = total_hits
+        _STATS_CACHE["checked"] = total_checked
+        _STATS_CACHE["dirty"] = False
+    return _STATS_CACHE["files"], _STATS_CACHE["hits"], _STATS_CACHE["checked"]
 
 
 def ensure_dirs() -> None:
@@ -119,7 +177,7 @@ def ensure_dirs() -> None:
     if not PROXIES_FILE.exists():
         PROXIES_FILE.write_text(
             "# One proxy per line for Proxy List mode (e.g. Webshare free 10)\n"
-            "# Formats: http://user:pass@ip:port | socks5://user:pass@ip:port | ip:port:user:pass | ip:port\n",
+            "# Formats: http://user:pass@ip:port | socks5h://user:pass@ip:port | ip:port:user:pass | ip:port\n",
             encoding="utf-8",
         )
         os.chmod(PROXIES_FILE, 0o600)
@@ -179,6 +237,8 @@ def normalize_proxy_line(line: str) -> Optional[str]:
     s = line.strip()
     if not s or s.startswith("#"):
         return None
+    if s.startswith("socks5://"):
+        return "socks5h://" + s[len("socks5://"):]
     if "://" in s:
         return s
     if "@" in s:
@@ -208,7 +268,7 @@ def load_proxy_list() -> List[str]:
 def save_proxy_list(urls: List[str]) -> None:
     header = (
         "# One proxy per line for Proxy List mode\n"
-        "# Formats: http://user:pass@ip:port | socks5://user:pass@ip:port | ip:port:user:pass | ip:port\n"
+        "# Formats: http://user:pass@ip:port | socks5h://user:pass@ip:port | ip:port:user:pass | ip:port\n"
     )
     body = "\n".join(urls) + ("\n" if urls else "")
     PROXIES_FILE.write_text(header + body, encoding="utf-8")
@@ -226,24 +286,66 @@ def copy_to_clipboard(text: str) -> Tuple[bool, str]:
         return False, str(exc)
 
 
-def count_saved_results() -> Tuple[int, int]:
-    files = sorted(RESULTS_DIR.glob("*.txt"))
-    total_hits = 0
-    for f in files:
-        for line in f.read_text(encoding="utf-8", errors="ignore").splitlines():
-            s = line.strip()
-            if s and not s.startswith("#"):
-                total_hits += 1
-    return len(files), total_hits
+def score_username(u: str) -> Tuple[str, int]:
+    """Score aesthetic/rarity value of a username -> (tier, points)."""
+    pts = 0
+    n = len(u)
+    if n == 2:
+        pts += 100
+    elif n == 3:
+        pts += 82
+    elif n == 4:
+        pts += 60
+    elif n == 5:
+        pts += 42
+    elif n <= 7:
+        pts += 24
+    else:
+        pts += 10
+
+    is_alpha = u.isalpha()
+    has_digit = any(c.isdigit() for c in u)
+    has_sym = ("_" in u) or ("." in u)
+
+    if is_alpha:
+        pts += 22
+    elif not has_sym:
+        pts += 10
+
+    if not has_digit:
+        pts += 6
+    if not has_sym:
+        pts += 6
+
+    # Palindrome or clean repeating pattern (abba, koko, x_x)
+    if n >= 3 and u == u[::-1]:
+        pts += 14
+    elif n == 4 and u[:2] == u[2:]:
+        pts += 12
+
+    # Pronounceable rhythm check on pure letters
+    if is_alpha and n <= 7:
+        v_count = sum(1 for c in u if c in VOWELS)
+        if 1 <= v_count <= max(1, n - 1):
+            alternations = sum(
+                1 for i in range(n - 1) if (u[i] in VOWELS) != (u[i + 1] in VOWELS)
+            )
+            if alternations >= n - 2:
+                pts += 14
+        if all(c in (CLEAN_CONSONANTS + "aeiou") for c in u):
+            pts += 6
+
+    if pts >= 92:
+        return "S", pts
+    if pts >= 74:
+        return "A", pts
+    if pts >= 52:
+        return "B", pts
+    return "C", pts
 
 
-def count_checked_history_total() -> int:
-    total = 0
-    for f in HISTORY_DIR.glob("*.checked"):
-        total += sum(
-            1 for line in f.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()
-        )
-    return total
+def sort_by_rarity(usernames: List[str]) -> List[str]:
+    return sorted(usernames, key=lambda u: (-score_username(u)[1], len(u), u))
 
 
 def validate_username(raw: str) -> Tuple[bool, str, str]:
@@ -395,8 +497,8 @@ def append_checked_history(profile_key: str, usernames: List[str]) -> None:
         return
     path = HISTORY_DIR / f"{profile_key}.checked"
     with path.open("a", encoding="utf-8") as fh:
-        for u in usernames:
-            fh.write(u + "\n")
+        fh.write("\n".join(usernames) + "\n")
+    invalidate_stats_cache()
 
 
 def enumerate_valid_strings(length: int, charset: str) -> List[str]:
@@ -502,16 +604,30 @@ class StaticProxyPool:
             st.cooldown_until = time.monotonic() + min(5.0 * st.fails, 60.0)
 
 
-class AdaptiveThrottle:
-    def __init__(self) -> None:
+class AdaptiveController:
+    """Tracks latency, 429 ratio, bandwidth bytes, and auto-tunes burst size."""
+
+    def __init__(self, initial_burst: int) -> None:
         self.outcomes: Deque[bool] = deque(maxlen=30)
         self.latencies_ms: Deque[int] = deque(maxlen=40)
         self.extra_delay: float = 0.0
+        self.burst_limit: int = max(1, min(initial_burst, 10))
+        self.est_bytes: int = 0
+        self.tunnels_opened: int = 0
 
-    def record(self, was_rate_limited: bool, latency_ms: int) -> None:
+    def add_tunnel(self) -> None:
+        self.tunnels_opened += 1
+        self.est_bytes += TLS_HANDSHAKE_EST_BYTES
+
+    def add_transfer(self, req_bytes: int, resp_bytes: int) -> None:
+        self.est_bytes += req_bytes + resp_bytes
+
+    def record(self, was_rate_limited: bool, latency_ms: int, burst_index: int = 1) -> None:
         self.outcomes.append(was_rate_limited)
         if latency_ms > 0:
             self.latencies_ms.append(latency_ms)
+        if was_rate_limited and burst_index > 1 and self.burst_limit > 1:
+            self.burst_limit = max(1, burst_index - 1)
         if len(self.outcomes) >= 8:
             rl_ratio = sum(1 for x in self.outcomes if x) / len(self.outcomes)
             if rl_ratio > 0.25:
@@ -523,6 +639,9 @@ class AdaptiveThrottle:
         if not self.latencies_ms:
             return 0
         return int(sum(self.latencies_ms) / len(self.latencies_ms))
+
+    def mb_used(self) -> float:
+        return self.est_bytes / (1024.0 * 1024.0)
 
 
 @dataclass
@@ -547,42 +666,153 @@ class BatchResult:
     stop_reason: str
     elapsed_sec: float
     avg_ms: int
+    mb_used: float
+    tunnels_opened: int
+    est_cost_usd: float
 
 
-def save_results_txt(meta: BatchMeta, res: BatchResult) -> Tuple[Path, int, int]:
-    filepath = RESULTS_DIR / f"{meta.profile_key}.txt"
-    now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+class StreamingResultsWriter:
+    """Crash-safe incremental writer for per-profile results .txt and .checked history."""
 
-    if not filepath.exists():
-        header = (
-            "# dc-checker results\n"
-            f"# mode    : {meta.mode_label}\n"
-            f"# charset : {meta.charset_label}\n"
-            f"# profile : {meta.profile_key}\n"
-            f"# created : {now_str}\n"
-            "# ------------------------------------------------------------\n"
-        )
-        filepath.write_text(header, encoding="utf-8")
+    def __init__(self, meta: BatchMeta) -> None:
+        self.meta = meta
+        self.filepath = RESULTS_DIR / f"{meta.profile_key}.txt"
+        self.existing: Set[str] = set()
+        self.new_saved: int = 0
+        self.batch_header_written: bool = False
+        self._pending_hits: List[str] = []
+        self._pending_hist: List[str] = []
+        self._last_flush: float = time.monotonic()
+        self._init_file()
 
-    existing: Set[str] = set()
-    for line in filepath.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = line.strip()
-        if s and not s.startswith("#"):
-            existing.add(s.lower())
+    def _init_file(self) -> None:
+        now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+        if not self.filepath.exists():
+            header = (
+                "# dc-checker results\n"
+                f"# mode    : {self.meta.mode_label}\n"
+                f"# charset : {self.meta.charset_label}\n"
+                f"# profile : {self.meta.profile_key}\n"
+                f"# created : {now_str}\n"
+                "# ------------------------------------------------------------\n"
+            )
+            self.filepath.write_text(header, encoding="utf-8")
+            invalidate_stats_cache()
+        else:
+            for line in self.filepath.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s and not s.startswith("#"):
+                    self.existing.add(s.lower())
 
-    new_hits: List[str] = []
-    for u in res.available:
-        if u not in existing:
-            existing.add(u)
-            new_hits.append(u)
+    def queue_hit(self, username: str) -> None:
+        if username not in self.existing:
+            self.existing.add(username)
+            self._pending_hits.append(username)
+            self.new_saved += 1
 
-    if new_hits:
-        with filepath.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n# batch {now_str} | checked={len(res.checked_ok)} | new={len(new_hits)}\n")
-            for u in new_hits:
-                fh.write(u + "\n")
+    def queue_checked(self, username: str) -> None:
+        if not self.meta.is_specific:
+            self._pending_hist.append(username)
 
-    return filepath, len(new_hits), len(existing)
+    def maybe_flush(self, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and len(self._pending_hist) < 25 and not self._pending_hits and (now - self._last_flush) < 2.0:
+            return
+        if self._pending_hits:
+            now_str = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+            with self.filepath.open("a", encoding="utf-8") as fh:
+                if not self.batch_header_written:
+                    fh.write(f"\n# batch {now_str}\n")
+                    self.batch_header_written = True
+                for u in self._pending_hits:
+                    fh.write(u + "\n")
+            self._pending_hits.clear()
+            invalidate_stats_cache()
+        if self._pending_hist:
+            append_checked_history(self.meta.profile_key, self._pending_hist)
+            self._pending_hist.clear()
+        self._last_flush = now
+
+    @property
+    def total_saved(self) -> int:
+        return len(self.existing)
+
+
+def build_discord_headers(is_curl: bool, close_conn: bool) -> Dict[str, str]:
+    headers = {
+        "Content-Type": "application/json",
+        "Origin": "https://discord.com",
+        "Referer": "https://discord.com/register",
+    }
+    if not is_curl:
+        headers["Accept"] = "*/*"
+        headers["Accept-Language"] = "en-US,en;q=0.9"
+        headers["User-Agent"] = FALLBACK_UA
+        if close_conn:
+            headers["Connection"] = "close"
+    return headers
+
+
+def make_client(proxy_url: Optional[str], max_clients: int = 4) -> Tuple[Any, bool]:
+    if HAS_CURL_CFFI and CurlAsyncSession is not None:
+        kwargs: Dict[str, Any] = {
+            "impersonate": "chrome",
+            "max_clients": max_clients,
+            "timeout": 15,
+        }
+        if proxy_url:
+            kwargs["proxy"] = proxy_url
+        return CurlAsyncSession(**kwargs), True
+    client = httpx.AsyncClient(
+        proxy=proxy_url,
+        http2=(proxy_url is None),
+        timeout=httpx.Timeout(15.0, connect=10.0),
+        limits=httpx.Limits(max_connections=max_clients + 2, max_keepalive_connections=max_clients),
+    )
+    return client, False
+
+
+async def close_client(client: Any, is_curl: bool) -> None:
+    if client is None:
+        return
+    try:
+        if is_curl:
+            await client.close()
+        else:
+            await client.aclose()
+    except Exception:
+        pass
+
+
+def parse_discord_400(resp: Any) -> str:
+    try:
+        data = resp.json()
+        errs = data.get("errors", {}).get("username", {}).get("_errors", [])
+        if errs and isinstance(errs, list):
+            msg = errs[0].get("message") or errs[0].get("code")
+            if msg:
+                return str(msg)
+        if "message" in data:
+            return str(data["message"])
+    except Exception:
+        pass
+    return "rejected (400)"
+
+
+def parse_retry_after(resp: Any) -> float:
+    try:
+        data = resp.json()
+        if "retry_after" in data:
+            return float(data["retry_after"])
+    except Exception:
+        pass
+    try:
+        hdr = resp.headers.get("retry-after")
+        if hdr:
+            return float(hdr)
+    except Exception:
+        pass
+    return 5.0
 
 
 def build_webhook_payload(
@@ -593,7 +823,8 @@ def build_webhook_payload(
     total_saved: int,
 ) -> Tuple[dict, Optional[bytes]]:
     checked_total = len(res.checked_ok)
-    avail_count = len(res.available)
+    sorted_hits = sort_by_rarity(res.available)
+    avail_count = len(sorted_hits)
     taken_count = len(res.taken)
     invalid_count = len(res.invalid)
     skipped_total = len(res.rate_limited) + len(res.errors)
@@ -611,26 +842,28 @@ def build_webhook_payload(
         title = "0 available"
 
     attach_bytes: Optional[bytes] = None
-    if not res.available:
+    if not sorted_hits:
         description = "No available usernames in this batch."
     else:
-        full_block = "\n".join(res.available)
+        formatted_lines = [f"[{score_username(u)[0]}] {u}" for u in sorted_hits]
+        full_block = "\n".join(formatted_lines)
+        raw_attach = "\n".join(sorted_hits) + "\n"
         if len(full_block) <= 3200:
             description = f"```text\n{full_block}\n```"
         else:
             preview_lines: List[str] = []
             char_sum = 0
-            for u in res.available:
-                if char_sum + len(u) + 1 > 2600:
+            for line in formatted_lines:
+                if char_sum + len(line) + 1 > 2600:
                     break
-                preview_lines.append(u)
-                char_sum += len(u) + 1
+                preview_lines.append(line)
+                char_sum += len(line) + 1
             preview_block = "\n".join(preview_lines)
             description = (
                 f"```text\n{preview_block}\n```\n"
-                f"Showing first {len(preview_lines)} of {avail_count}. Full batch attached."
+                f"Showing top {len(preview_lines)} of {avail_count} (sorted by rarity). Full batch attached."
             )
-            attach_bytes = (full_block + "\n").encode("utf-8")
+            attach_bytes = raw_attach.encode("utf-8")
 
     cfg_lines = [
         f"Mode: `{meta.mode_label}`",
@@ -642,6 +875,7 @@ def build_webhook_payload(
         f"Checked: `{checked_total:,}` ({rate_rps:.1f}/s)",
         f"Available: `{avail_count:,}` ({hit_pct:.1f}%)",
         f"Taken: `{taken_count:,}`",
+        f"Traffic: `~{res.mb_used:.2f} MB` (`${res.est_cost_usd:.4f}`)",
     ]
     if invalid_count > 0:
         run_lines.append(f"Invalid: `{invalid_count:,}`")
@@ -660,16 +894,19 @@ def build_webhook_payload(
     if res.stopped_early and res.stop_reason:
         fields.append({"name": "Stop Reason", "value": res.stop_reason[:950], "inline": False})
 
+    engine_tag = "curl_cffi" if HAS_CURL_CFFI else "httpx"
     payload = {
         "username": "dc-checker",
         "embeds": [
             {
-                "author": {"name": f"dc-checker • {meta.profile_key}"},
+                "author": {"name": f"dc-checker v4 • {meta.profile_key}"},
                 "title": title,
                 "description": description,
                 "color": color,
                 "fields": fields,
-                "footer": {"text": f"{res.elapsed_sec:.1f}s • avg {res.avg_ms}ms • unauthed check"},
+                "footer": {
+                    "text": f"{res.elapsed_sec:.1f}s • avg {res.avg_ms}ms • {engine_tag} • {res.tunnels_opened} IPs"
+                },
                 "timestamp": datetime.now().astimezone().isoformat(),
             }
         ],
@@ -735,12 +972,13 @@ async def send_webhook_report(
 async def send_instant_hit_webhook(webhook_url: str, username: str, source_label: str) -> None:
     if not webhook_url:
         return
+    tier, _ = score_username(username)
     payload = {
         "username": "dc-checker",
         "embeds": [
             {
                 "author": {"name": f"live hit • {source_label}"},
-                "title": f"`{username}` is available",
+                "title": f"[{tier}] `{username}` is available",
                 "color": 0x57F287,
                 "timestamp": datetime.now().astimezone().isoformat(),
             }
@@ -755,14 +993,15 @@ async def send_webhook_test(webhook_url: str, cfg: dict) -> Tuple[bool, str]:
         "gateway": "rotating gateway",
         "list": f"proxy list ({len(load_proxy_list())} loaded)",
     }.get(cfg.get("proxy_mode", "none"), "unknown")
+    eng = "curl_cffi (chrome)" if HAS_CURL_CFFI else "httpx"
 
     payload = {
         "username": "dc-checker",
         "embeds": [
             {
-                "author": {"name": "dc-checker • test"},
+                "author": {"name": "dc-checker v4 • test"},
                 "title": "Webhook connected",
-                "description": f"Proxy mode: `{mode_label}`",
+                "description": f"Proxy: `{mode_label}` • Engine: `{eng}`",
                 "color": 0x5865F2,
                 "timestamp": datetime.now().astimezone().isoformat(),
             }
@@ -771,78 +1010,32 @@ async def send_webhook_test(webhook_url: str, cfg: dict) -> Tuple[bool, str]:
     return await send_webhook_payload(webhook_url, payload)
 
 
-def build_headers(close_conn: bool) -> Dict[str, str]:
-    headers = {
-        "Content-Type": "application/json",
-        "Accept": "*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Origin": "https://discord.com",
-        "Referer": "https://discord.com/register",
-        "User-Agent": USER_AGENT,
-    }
-    if close_conn:
-        headers["Connection"] = "close"
-    return headers
-
-
-def parse_discord_400(resp: httpx.Response) -> str:
-    try:
-        data = resp.json()
-        errs = data.get("errors", {}).get("username", {}).get("_errors", [])
-        if errs and isinstance(errs, list):
-            msg = errs[0].get("message") or errs[0].get("code")
-            if msg:
-                return str(msg)
-        if "message" in data:
-            return str(data["message"])
-    except Exception:
-        pass
-    return "rejected (400)"
-
-
-def parse_retry_after(resp: httpx.Response) -> float:
-    try:
-        data = resp.json()
-        if "retry_after" in data:
-            return float(data["retry_after"])
-    except Exception:
-        pass
-    hdr = resp.headers.get("retry-after")
-    if hdr:
-        try:
-            return float(hdr)
-        except Exception:
-            pass
-    return 5.0
-
-
 async def probe_single_proxy(proxy_url: Optional[str]) -> Tuple[str, int, str]:
     t0 = time.monotonic()
+    client, is_curl = make_client(proxy_url, max_clients=2)
     try:
-        async with httpx.AsyncClient(
-            proxy=proxy_url,
-            http2=(proxy_url is None),
-            timeout=httpx.Timeout(10.0, connect=7.0),
-        ) as client:
-            resp = await client.post(
-                DISCORD_ENDPOINT,
-                headers=build_headers(close_conn=(proxy_url is not None)),
-                json={"username": "discord"},
-            )
+        resp = await client.post(
+            DISCORD_ENDPOINT,
+            headers=build_discord_headers(is_curl, close_conn=True),
+            json={"username": "discord"},
+        )
         ms = int((time.monotonic() - t0) * 1000)
+        eng = "chrome-tls" if is_curl else "httpx"
         if resp.status_code in (200, 400):
-            return "OK", ms, f"HTTP {resp.status_code}"
+            return "OK", ms, f"HTTP {resp.status_code} ({eng})"
         if resp.status_code == 429:
             ra = parse_retry_after(resp)
-            return "429", ms, f"retry {ra:.0f}s"
-        return "ERR", ms, f"HTTP {resp.status_code}"
+            return "429", ms, f"retry {ra:.0f}s ({eng})"
+        return "ERR", ms, f"HTTP {resp.status_code} ({eng})"
     except Exception as exc:
         ms = int((time.monotonic() - t0) * 1000)
         return "DEAD", ms, type(exc).__name__
+    finally:
+        await close_client(client, is_curl)
 
 
 async def validate_all_proxies(urls: List[str]) -> List[Tuple[str, str, int, str]]:
-    sem = asyncio.Semaphore(10)
+    sem = asyncio.Semaphore(12)
 
     async def check(u: str) -> Tuple[str, str, int, str]:
         async with sem:
@@ -852,9 +1045,37 @@ async def validate_all_proxies(urls: List[str]) -> List[Tuple[str, str, int, str
     return list(await asyncio.gather(*(check(u) for u in urls)))
 
 
+async def verify_hit_fresh(username: str, proxy_mode: str, gateway_url: str, proxy_list: List[str]) -> bool:
+    """Double-verify an available hit on a brand-new tunnel/IP."""
+    p_url: Optional[str] = None
+    if proxy_mode == "gateway":
+        p_url = gateway_url
+    elif proxy_mode == "list" and proxy_list:
+        p_url = random.choice(proxy_list)
+    client, is_curl = make_client(p_url, max_clients=1)
+    try:
+        resp = await client.post(
+            DISCORD_ENDPOINT,
+            headers=build_discord_headers(is_curl, close_conn=True),
+            json={"username": username},
+        )
+        if resp.status_code == 200:
+            return resp.json().get("taken") is False
+        return True
+    except Exception:
+        return True
+    finally:
+        await close_client(client, is_curl)
+
+
 async def run_batch(
-    candidates: List[str], meta: BatchMeta, cfg: dict
-) -> BatchResult:
+    candidates: List[str],
+    meta: BatchMeta,
+    cfg: dict,
+    workers_override: Optional[int] = None,
+    burst_override: Optional[int] = None,
+    max_mb_override: Optional[float] = None,
+) -> Tuple[BatchResult, StreamingResultsWriter]:
     proxy_mode = cfg.get("proxy_mode", "none")
     gateway_url = cfg.get("gateway_url", "").strip()
     proxy_list = load_proxy_list() if proxy_mode == "list" else []
@@ -864,9 +1085,14 @@ async def run_batch(
     elif proxy_mode == "list" and not proxy_list:
         proxy_mode = "none"
 
+    burst_cfg = burst_override if burst_override is not None else int(cfg.get("burst_per_ip", 3))
+    burst_cfg = max(1, min(burst_cfg, 10))
+    max_mb = max_mb_override if max_mb_override is not None else float(cfg.get("max_mb_per_batch", 0.0))
+    price_per_gb = float(cfg.get("price_per_gb", 1.0))
+
     meta.proxy_mode = {
         "none": "direct",
-        "gateway": "rotating gateway",
+        "gateway": f"gateway (burst {burst_cfg})",
         "list": f"proxy list ({len(proxy_list)})",
     }[proxy_mode]
 
@@ -879,6 +1105,7 @@ async def run_batch(
 
     live_hits: Deque[str] = deque(maxlen=8)
     recent_events: Deque[str] = deque(maxlen=4)
+    bg_tasks: Set[asyncio.Task] = set()
 
     stopped_early = False
     stop_reason = ""
@@ -887,7 +1114,8 @@ async def run_batch(
     sigint_count = 0
     stop_event = asyncio.Event()
     state_lock = asyncio.Lock()
-    throttle = AdaptiveThrottle()
+    ctrl = AdaptiveController(initial_burst=burst_cfg)
+    writer = StreamingResultsWriter(meta)
 
     double_verify = bool(cfg.get("double_verify", True)) and (proxy_mode != "none")
     instant_wh = bool(cfg.get("instant_hit_webhook", False)) and bool(cfg.get("webhook_url"))
@@ -899,8 +1127,10 @@ async def run_batch(
     for u in candidates:
         queue.put_nowait(u)
 
-    if proxy_mode == "gateway":
-        workers = max(1, min(int(cfg.get("concurrency_gateway", 10)), len(candidates)))
+    if workers_override is not None and proxy_mode != "none":
+        workers = max(1, min(workers_override, len(candidates)))
+    elif proxy_mode == "gateway":
+        workers = max(1, min(int(cfg.get("concurrency_gateway", 15)), len(candidates)))
     elif proxy_mode == "list":
         workers = max(1, min(int(cfg.get("concurrency_list", 5)), len(proxy_list), len(candidates)))
     else:
@@ -908,22 +1138,13 @@ async def run_batch(
 
     direct_delay = float(cfg.get("direct_delay", 1.8))
     list_pool = StaticProxyPool(proxy_list, float(cfg.get("list_ip_delay", 1.6))) if proxy_mode == "list" else None
-    list_clients: Dict[str, httpx.AsyncClient] = {}
+    list_clients: Dict[str, Tuple[Any, bool]] = {}
 
-    if proxy_mode == "gateway":
-        shared_client: Optional[httpx.AsyncClient] = httpx.AsyncClient(
-            proxy=gateway_url,
-            http2=False,
-            timeout=httpx.Timeout(15.0, connect=10.0),
-            limits=httpx.Limits(max_connections=workers + 4, max_keepalive_connections=0),
-        )
-    elif proxy_mode == "none":
-        shared_client = httpx.AsyncClient(
-            http2=True,
-            timeout=httpx.Timeout(12.0, connect=8.0),
-        )
-    else:
-        shared_client = None
+    direct_client: Any = None
+    direct_is_curl = False
+    if proxy_mode == "none":
+        direct_client, direct_is_curl = make_client(None, max_clients=2)
+        ctrl.add_tunnel()
 
     progress = Progress(
         SpinnerColumn(style=C_ACCENT),
@@ -937,27 +1158,36 @@ async def run_batch(
     )
     task_id = progress.add_task("scan", total=len(candidates))
 
+    def spawn_bg(coro: Any) -> None:
+        t = asyncio.create_task(coro)
+        bg_tasks.add(t)
+        t.add_done_callback(bg_tasks.discard)
+
     def render_hud() -> Panel:
         w = ui_width()
         elapsed = max(time.monotonic() - start_time, 0.05)
         rps = done_count / elapsed
         rl_err = len(rate_limited) + len(errors)
+        mb = ctrl.mb_used()
+        cost = (mb / 1024.0) * price_per_gb
+        eng = "chrome-h2" if HAS_CURL_CFFI else "httpx"
 
         stats = Table.grid(expand=True)
         stats.add_column()
         stats.add_column(justify="right")
         stats.add_row(
             f"[bold {C_TEXT}]{meta.mode_label}[/bold {C_TEXT}] [{C_MUTED}]• {meta.charset_label}[/{C_MUTED}]",
-            f"[{C_MUTED}]{meta.proxy_mode} • {workers}w[/{C_MUTED}]",
+            f"[{C_MUTED}]{eng} • {workers}w • b{ctrl.burst_limit}[/{C_MUTED}]",
         )
 
-        metrics = Table.grid(padding=(0, 3))
+        metrics = Table.grid(padding=(0, 2))
         metrics.add_row(
             f"[{C_MUTED}]avail[/{C_MUTED}] [bold {C_OK}]{len(available):,}[/bold {C_OK}]",
             f"[{C_MUTED}]taken[/{C_MUTED}] [{C_TEXT}]{len(taken):,}[/{C_TEXT}]",
             f"[{C_MUTED}]rl/err[/{C_MUTED}] [{C_WARN if rl_err else C_MUTED}]{rl_err:,}[/{C_WARN if rl_err else C_MUTED}]",
             f"[{C_MUTED}]rate[/{C_MUTED}] [{C_ACCENT}]{rps:.1f}/s[/{C_ACCENT}]",
-            f"[{C_MUTED}]ping[/{C_MUTED}] [{C_TEXT}]{throttle.avg_ms()}ms[/{C_TEXT}]",
+            f"[{C_MUTED}]ping[/{C_MUTED}] [{C_TEXT}]{ctrl.avg_ms()}ms[/{C_TEXT}]",
+            f"[{C_MUTED}]net[/{C_MUTED}] [{C_TEXT}]{mb:.2f}MB[/{C_TEXT}] [{C_MUTED}](${cost:.3f})[/{C_MUTED}]",
         )
 
         body_parts = [stats, Text(""), progress, Text(""), metrics]
@@ -968,7 +1198,9 @@ async def run_batch(
             for idx, h in enumerate(live_hits):
                 if idx > 0:
                     hit_lines.append("\n")
-                hit_lines.append("  + ", style=f"bold {C_OK}")
+                tier, _ = score_username(h)
+                t_col = C_GOLD if tier == "S" else (C_OK if tier == "A" else C_ACCENT)
+                hit_lines.append(f"  [{tier}] ", style=f"bold {t_col}")
                 hit_lines.append(h, style="bold white")
             body_parts.append(hit_lines)
         elif recent_events:
@@ -982,197 +1214,13 @@ async def run_batch(
 
         return Panel(
             Group(*body_parts),
-            title=f"[bold {C_ACCENT}]dc-checker[/bold {C_ACCENT}] [{C_MUTED}]ctrl+c to stop & save[/{C_MUTED}]",
+            title=f"[bold {C_ACCENT}]dc-checker v4[/bold {C_ACCENT}] [{C_MUTED}]ctrl+c to stop & save[/{C_MUTED}]",
             title_align="left",
             border_style=C_BORDER,
             box=box.ROUNDED,
             width=w,
             padding=(0, 1),
         )
-
-    async def single_request(
-        username: str,
-    ) -> Tuple[Optional[httpx.Response], Optional[ProxyState], Optional[str], int]:
-        proxy_state: Optional[ProxyState] = None
-        client: Optional[httpx.AsyncClient] = shared_client
-
-        if proxy_mode == "list" and list_pool is not None:
-            while not stop_event.is_set():
-                proxy_state, wait_for = await list_pool.acquire()
-                if proxy_state is not None:
-                    break
-                if wait_for > 25.0:
-                    return None, None, f"COOLDOWN:{wait_for:.0f}", 0
-                await asyncio.sleep(min(wait_for, 2.0))
-            if stop_event.is_set() or proxy_state is None:
-                return None, None, "STOPPED", 0
-            if proxy_state.url not in list_clients:
-                list_clients[proxy_state.url] = httpx.AsyncClient(
-                    proxy=proxy_state.url,
-                    http2=False,
-                    timeout=httpx.Timeout(15.0, connect=10.0),
-                )
-            client = list_clients[proxy_state.url]
-
-        assert client is not None
-        if throttle.extra_delay > 0.0 and proxy_mode == "gateway":
-            await asyncio.sleep(throttle.extra_delay)
-
-        t0 = time.monotonic()
-        try:
-            resp = await client.post(
-                DISCORD_ENDPOINT,
-                headers=build_headers(close_conn=(proxy_mode == "gateway")),
-                json={"username": username},
-            )
-            ms = int((time.monotonic() - t0) * 1000)
-            return resp, proxy_state, None, ms
-        except Exception as exc:
-            ms = int((time.monotonic() - t0) * 1000)
-            return None, proxy_state, type(exc).__name__, ms
-
-    async def check_one(username: str) -> None:
-        nonlocal consecutive_failures, stopped_early, stop_reason
-        max_attempts = 3 if proxy_mode in ("gateway", "list") else 2
-
-        for attempt in range(1, max_attempts + 1):
-            if stop_event.is_set():
-                return
-
-            resp, proxy_state, err_tag, ms = await single_request(username)
-            if err_tag == "STOPPED":
-                return
-            if err_tag and err_tag.startswith("COOLDOWN:"):
-                secs = err_tag.split(":", 1)[1]
-                async with state_lock:
-                    stopped_early = True
-                    stop_reason = f"All proxies on cooldown ({secs}s wait). Stopped cleanly."
-                    stop_event.set()
-                return
-
-            if resp is None:
-                if proxy_mode == "list" and list_pool is not None and proxy_state is not None:
-                    await list_pool.mark_failed(proxy_state)
-                if attempt < max_attempts and not stop_event.is_set():
-                    await asyncio.sleep(0.5)
-                    continue
-                async with state_lock:
-                    errors.append((username, err_tag or "Error"))
-                    recent_events.append(f"err   {username} ({err_tag})")
-                    consecutive_failures += 1
-                    if consecutive_failures >= 15:
-                        stopped_early = True
-                        stop_reason = f"15 consecutive errors (last: {err_tag}). Check proxy credentials."
-                        stop_event.set()
-                return
-
-            if resp.status_code == 200:
-                throttle.record(False, ms)
-                try:
-                    data = resp.json()
-                except Exception:
-                    data = {}
-                taken_flag = data.get("taken")
-
-                if taken_flag is False:
-                    confirmed = True
-                    if double_verify and not stop_event.is_set():
-                        v_resp, _, _, v_ms = await single_request(username)
-                        if v_resp is not None and v_resp.status_code == 200:
-                            throttle.record(False, v_ms)
-                            try:
-                                if v_resp.json().get("taken") is True:
-                                    confirmed = False
-                            except Exception:
-                                pass
-                    async with state_lock:
-                        if confirmed:
-                            available.append(username)
-                            live_hits.append(username)
-                        else:
-                            taken.append(username)
-                            recent_events.append(f"taken {username} (verify)")
-                        checked_ok.append(username)
-                        consecutive_failures = 0
-                    if confirmed and instant_wh:
-                        asyncio.create_task(send_instant_hit_webhook(wh_url, username, meta.profile_key))
-                elif taken_flag is True:
-                    async with state_lock:
-                        taken.append(username)
-                        checked_ok.append(username)
-                        recent_events.append(f"taken {username}")
-                        consecutive_failures = 0
-                else:
-                    async with state_lock:
-                        errors.append((username, "Bad200"))
-                        consecutive_failures += 1
-
-                if proxy_mode == "none" and not stop_event.is_set() and not queue.empty():
-                    await asyncio.sleep(direct_delay)
-                return
-
-            if resp.status_code == 400:
-                throttle.record(False, ms)
-                reason = parse_discord_400(resp)
-                async with state_lock:
-                    invalid.append((username, reason))
-                    checked_ok.append(username)
-                    recent_events.append(f"skip  {username} ({reason})")
-                    consecutive_failures = 0
-                if proxy_mode == "none" and not stop_event.is_set() and not queue.empty():
-                    await asyncio.sleep(direct_delay)
-                return
-
-            if resp.status_code == 429:
-                throttle.record(True, ms)
-                retry_after = parse_retry_after(resp)
-                if proxy_mode == "list" and list_pool is not None and proxy_state is not None:
-                    await list_pool.mark_rate_limited(proxy_state, retry_after)
-                    if attempt < max_attempts:
-                        continue
-                elif proxy_mode == "gateway":
-                    if attempt < max_attempts:
-                        await asyncio.sleep(0.4 + throttle.extra_delay)
-                        continue
-                else:
-                    if retry_after <= 15.0 and attempt < max_attempts:
-                        recent_events.append(f"429   waiting {retry_after:.1f}s")
-                        await asyncio.sleep(retry_after + 0.6)
-                        continue
-                    async with state_lock:
-                        rate_limited.append(username)
-                        stopped_early = True
-                        stop_reason = (
-                            f"Direct IP rate-limited (retry_after={retry_after:.0f}s). "
-                            "Use proxies in [S] Settings for larger batches."
-                        )
-                        stop_event.set()
-                    return
-
-                async with state_lock:
-                    rate_limited.append(username)
-                    recent_events.append(f"429   {username}")
-                    consecutive_failures += 1
-                    if consecutive_failures >= 15:
-                        stopped_early = True
-                        stop_reason = "15 consecutive 429/errors. Stopped to protect proxy quota."
-                        stop_event.set()
-                return
-
-            if proxy_mode == "list" and list_pool is not None and proxy_state is not None:
-                await list_pool.mark_failed(proxy_state)
-            if attempt < max_attempts and not stop_event.is_set():
-                await asyncio.sleep(0.7)
-                continue
-            async with state_lock:
-                errors.append((username, f"HTTP {resp.status_code}"))
-                recent_events.append(f"http  {resp.status_code} on {username}")
-                consecutive_failures += 1
-                if consecutive_failures >= 15:
-                    stopped_early = True
-                    stop_reason = f"15 consecutive failures (last HTTP {resp.status_code})."
-                    stop_event.set()
-            return
 
     tasks: List[asyncio.Task] = []
     loop = asyncio.get_running_loop()
@@ -1192,38 +1240,250 @@ async def run_batch(
     except NotImplementedError:
         pass
 
-    async def worker(live: Live) -> None:
-        nonlocal done_count
-        while not stop_event.is_set():
-            try:
-                username = queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            try:
-                await check_one(username)
-            finally:
-                done_count += 1
-                progress.advance(task_id, 1)
-                live.update(render_hud())
-                queue.task_done()
+    async def worker() -> None:
+        nonlocal consecutive_failures, stopped_early, stop_reason, done_count
+        gw_client: Any = None
+        gw_is_curl = False
+        gw_uses = 0
+
+        async def rotate_gw() -> None:
+            nonlocal gw_client, gw_is_curl, gw_uses
+            if gw_client is not None:
+                await close_client(gw_client, gw_is_curl)
+                gw_client = None
+            gw_uses = 0
+
+        try:
+            while not stop_event.is_set():
+                if max_mb > 0.0 and ctrl.mb_used() >= max_mb:
+                    async with state_lock:
+                        stopped_early = True
+                        stop_reason = f"Reached bandwidth cap ({max_mb:.1f} MB). Stopped cleanly."
+                        stop_event.set()
+                    return
+
+                try:
+                    username = queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+
+                try:
+                    max_attempts = 3 if proxy_mode in ("gateway", "list") else 2
+                    for attempt in range(1, max_attempts + 1):
+                        if stop_event.is_set():
+                            break
+
+                        proxy_state: Optional[ProxyState] = None
+                        client: Any = None
+                        is_curl = False
+                        burst_idx = 1
+
+                        if proxy_mode == "gateway":
+                            if gw_client is None or gw_uses >= ctrl.burst_limit:
+                                await rotate_gw()
+                                gw_client, gw_is_curl = make_client(gateway_url, max_clients=2)
+                                ctrl.add_tunnel()
+                            gw_uses += 1
+                            burst_idx = gw_uses
+                            client, is_curl = gw_client, gw_is_curl
+                            if ctrl.extra_delay > 0.0:
+                                await asyncio.sleep(ctrl.extra_delay)
+                        elif proxy_mode == "list" and list_pool is not None:
+                            while not stop_event.is_set():
+                                proxy_state, wait_for = await list_pool.acquire()
+                                if proxy_state is not None:
+                                    break
+                                if wait_for > 25.0:
+                                    async with state_lock:
+                                        stopped_early = True
+                                        stop_reason = f"All proxies on cooldown ({wait_for:.0f}s wait)."
+                                        stop_event.set()
+                                    break
+                                await asyncio.sleep(min(wait_for, 2.0))
+                            if stop_event.is_set() or proxy_state is None:
+                                break
+                            if proxy_state.url not in list_clients:
+                                list_clients[proxy_state.url] = make_client(proxy_state.url, max_clients=2)
+                                ctrl.add_tunnel()
+                            client, is_curl = list_clients[proxy_state.url]
+                        else:
+                            client, is_curl = direct_client, direct_is_curl
+
+                        t0 = time.monotonic()
+                        try:
+                            resp = await client.post(
+                                DISCORD_ENDPOINT,
+                                headers=build_discord_headers(
+                                    is_curl, close_conn=(proxy_mode == "gateway" and ctrl.burst_limit == 1)
+                                ),
+                                json={"username": username},
+                            )
+                            ms = int((time.monotonic() - t0) * 1000)
+                            resp_len = len(resp.content) + 420
+                            ctrl.add_transfer(260 + len(username), resp_len)
+                        except Exception as exc:
+                            ms = int((time.monotonic() - t0) * 1000)
+                            if proxy_mode == "gateway":
+                                await rotate_gw()
+                            elif proxy_mode == "list" and list_pool is not None and proxy_state is not None:
+                                await list_pool.mark_failed(proxy_state)
+                            if attempt < max_attempts and not stop_event.is_set():
+                                await asyncio.sleep(0.45)
+                                continue
+                            async with state_lock:
+                                errors.append((username, type(exc).__name__))
+                                recent_events.append(f"err   {username} ({type(exc).__name__})")
+                                consecutive_failures += 1
+                                if consecutive_failures >= 15:
+                                    stopped_early = True
+                                    stop_reason = f"15 consecutive errors (last: {type(exc).__name__}). Check proxy."
+                                    stop_event.set()
+                            break
+
+                        if resp.status_code == 200:
+                            ctrl.record(False, ms, burst_idx)
+                            try:
+                                data = resp.json()
+                            except Exception:
+                                data = {}
+                            taken_flag = data.get("taken")
+
+                            if taken_flag is False:
+                                confirmed = True
+                                if double_verify and (len(username) <= 5 or meta.is_specific) and not stop_event.is_set():
+                                    confirmed = await verify_hit_fresh(username, proxy_mode, gateway_url, proxy_list)
+                                    ctrl.add_tunnel()
+                                    ctrl.add_transfer(260 + len(username), 460)
+                                async with state_lock:
+                                    if confirmed:
+                                        available.append(username)
+                                        live_hits.append(username)
+                                        writer.queue_hit(username)
+                                    else:
+                                        taken.append(username)
+                                        recent_events.append(f"taken {username} (re-verified)")
+                                    checked_ok.append(username)
+                                    writer.queue_checked(username)
+                                    writer.maybe_flush()
+                                    consecutive_failures = 0
+                                if confirmed and instant_wh:
+                                    spawn_bg(send_instant_hit_webhook(wh_url, username, meta.profile_key))
+                            elif taken_flag is True:
+                                async with state_lock:
+                                    taken.append(username)
+                                    checked_ok.append(username)
+                                    writer.queue_checked(username)
+                                    writer.maybe_flush()
+                                    recent_events.append(f"taken {username}")
+                                    consecutive_failures = 0
+                            else:
+                                async with state_lock:
+                                    errors.append((username, "Bad200"))
+                                    consecutive_failures += 1
+
+                            if proxy_mode == "none" and not stop_event.is_set() and not queue.empty():
+                                await asyncio.sleep(direct_delay)
+                            break
+
+                        if resp.status_code == 400:
+                            ctrl.record(False, ms, burst_idx)
+                            reason = parse_discord_400(resp)
+                            async with state_lock:
+                                invalid.append((username, reason))
+                                checked_ok.append(username)
+                                writer.queue_checked(username)
+                                writer.maybe_flush()
+                                recent_events.append(f"skip  {username} ({reason})")
+                                consecutive_failures = 0
+                            if proxy_mode == "none" and not stop_event.is_set() and not queue.empty():
+                                await asyncio.sleep(direct_delay)
+                            break
+
+                        if resp.status_code == 429:
+                            ctrl.record(True, ms, burst_idx)
+                            retry_after = parse_retry_after(resp)
+                            if proxy_mode == "gateway":
+                                await rotate_gw()
+                                if attempt < max_attempts:
+                                    await asyncio.sleep(0.35 + ctrl.extra_delay)
+                                    continue
+                            elif proxy_mode == "list" and list_pool is not None and proxy_state is not None:
+                                await list_pool.mark_rate_limited(proxy_state, retry_after)
+                                if attempt < max_attempts:
+                                    continue
+                            else:
+                                if retry_after <= 15.0 and attempt < max_attempts:
+                                    recent_events.append(f"429   waiting {retry_after:.1f}s")
+                                    await asyncio.sleep(retry_after + 0.6)
+                                    continue
+                                async with state_lock:
+                                    rate_limited.append(username)
+                                    stopped_early = True
+                                    stop_reason = (
+                                        f"Direct IP rate-limited (retry_after={retry_after:.0f}s). "
+                                        "Use proxies in [S] Settings for larger batches."
+                                    )
+                                    stop_event.set()
+                                break
+
+                            async with state_lock:
+                                rate_limited.append(username)
+                                recent_events.append(f"429   {username}")
+                                consecutive_failures += 1
+                                if consecutive_failures >= 15:
+                                    stopped_early = True
+                                    stop_reason = "15 consecutive 429/errors. Stopped to protect proxy quota."
+                                    stop_event.set()
+                            break
+
+                        # 403 / 5xx
+                        if proxy_mode == "gateway":
+                            await rotate_gw()
+                        elif proxy_mode == "list" and list_pool is not None and proxy_state is not None:
+                            await list_pool.mark_failed(proxy_state)
+                        if attempt < max_attempts and not stop_event.is_set():
+                            await asyncio.sleep(0.6)
+                            continue
+                        async with state_lock:
+                            errors.append((username, f"HTTP {resp.status_code}"))
+                            recent_events.append(f"http  {resp.status_code} on {username}")
+                            consecutive_failures += 1
+                            if consecutive_failures >= 15:
+                                stopped_early = True
+                                stop_reason = f"15 consecutive failures (last HTTP {resp.status_code})."
+                                stop_event.set()
+                        break
+                finally:
+                    done_count += 1
+                    progress.advance(task_id, 1)
+                    queue.task_done()
+        finally:
+            await rotate_gw()
 
     try:
-        with Live(render_hud(), console=console, refresh_per_second=8, transient=False) as live:
-            tasks = [asyncio.create_task(worker(live)) for _ in range(workers)]
+        with Live(get_renderable=render_hud, console=console, refresh_per_second=8, transient=False) as live:
+            tasks = [asyncio.create_task(worker()) for _ in range(workers)]
             await asyncio.gather(*tasks, return_exceptions=True)
-            live.update(render_hud())
+            live.refresh()
     finally:
         try:
             loop.remove_signal_handler(signal.SIGINT)
         except NotImplementedError:
             pass
-        if shared_client is not None:
-            await shared_client.aclose()
+        writer.maybe_flush(force=True)
+        if bg_tasks:
+            await asyncio.gather(*list(bg_tasks), return_exceptions=True)
+        if direct_client is not None:
+            await close_client(direct_client, direct_is_curl)
         if list_clients:
-            await asyncio.gather(*(c.aclose() for c in list_clients.values()), return_exceptions=True)
+            await asyncio.gather(
+                *(close_client(c, ic) for c, ic in list_clients.values()),
+                return_exceptions=True,
+            )
 
-    return BatchResult(
-        available=available,
+    mb_final = ctrl.mb_used()
+    res = BatchResult(
+        available=sort_by_rarity(available),
         taken=taken,
         invalid=invalid,
         rate_limited=rate_limited,
@@ -1232,8 +1492,12 @@ async def run_batch(
         stopped_early=stopped_early,
         stop_reason=stop_reason,
         elapsed_sec=time.monotonic() - start_time,
-        avg_ms=throttle.avg_ms(),
+        avg_ms=ctrl.avg_ms(),
+        mb_used=mb_final,
+        tunnels_opened=ctrl.tunnels_opened,
+        est_cost_usd=(mb_final / 1024.0) * price_per_gb,
     )
+    return res, writer
 
 
 async def run_watchlist_monitor(targets: List[str], interval_sec: int, cfg: dict) -> None:
@@ -1279,53 +1543,67 @@ async def run_watchlist_monitor(targets: List[str], interval_sec: int, cfg: dict
             tbl.add_row(u, st_fmt, ts)
         return Panel(
             tbl,
-            title=f"[bold {C_ACCENT}]watchlist monitor[/bold {C_ACCENT}] [{C_MUTED}]round {round_num} • every {interval_sec}s • ctrl+c to stop[/{C_MUTED}]",
+            title=f"[bold {C_ACCENT}]watchlist[/bold {C_ACCENT}] [{C_MUTED}]round {round_num} • every {interval_sec}s • ctrl+c to stop[/{C_MUTED}]",
             title_align="left",
             border_style=C_BORDER,
             box=box.ROUNDED,
             width=w,
         )
 
+    watch_meta = BatchMeta("Watchlist", "Monitored", "watchlist_hits", len(targets), proxy_mode, True)
+    watch_writer = StreamingResultsWriter(watch_meta)
+    client: Any = None
+    is_curl = False
     idx_cursor = 0
+
     try:
-        with Live(render_watch(), console=console, refresh_per_second=4) as live:
+        with Live(get_renderable=render_watch, console=console, refresh_per_second=4) as live:
             while not stop_event.is_set():
                 round_num += 1
-                live.update(render_watch())
+                p_url: Optional[str] = None
+                if proxy_mode == "gateway":
+                    p_url = gateway_url
+                    if client is not None:
+                        await close_client(client, is_curl)
+                        client = None
+                elif proxy_mode == "list":
+                    p_url = proxy_list[idx_cursor % len(proxy_list)]
+                    idx_cursor += 1
+                    if client is not None:
+                        await close_client(client, is_curl)
+                        client = None
+
+                if client is None:
+                    client, is_curl = make_client(p_url, max_clients=2)
+
                 for u in targets:
                     if stop_event.is_set():
                         break
-                    p_url: Optional[str] = None
-                    if proxy_mode == "gateway":
-                        p_url = gateway_url
-                    elif proxy_mode == "list":
-                        p_url = proxy_list[idx_cursor % len(proxy_list)]
-                        idx_cursor += 1
                     try:
-                        async with httpx.AsyncClient(
-                            proxy=p_url,
-                            http2=(p_url is None),
-                            timeout=httpx.Timeout(12.0, connect=8.0),
-                        ) as client:
-                            resp = await client.post(
-                                DISCORD_ENDPOINT,
-                                headers=build_headers(close_conn=(p_url is not None)),
-                                json={"username": u},
-                            )
+                        resp = await client.post(
+                            DISCORD_ENDPOINT,
+                            headers=build_discord_headers(is_curl, close_conn=False),
+                            json={"username": u},
+                        )
                         now_t = datetime.now().strftime("%H:%M:%S")
                         if resp.status_code == 200:
                             tk = resp.json().get("taken")
                             if tk is False:
-                                statuses[u] = ("AVAILABLE", now_t)
-                                if u not in alerted:
-                                    alerted.add(u)
-                                    sys.stdout.write("\a")
-                                    sys.stdout.flush()
-                                    meta = BatchMeta("Watchlist", "Monitored", "watchlist_hits", 1, proxy_mode, True)
-                                    res = BatchResult([u], [], [], [], [], [u], False, "", 0.0, 0)
-                                    save_results_txt(meta, res)
-                                    if wh_url:
-                                        await send_instant_hit_webhook(wh_url, u, "watchlist")
+                                confirmed = True
+                                if proxy_mode != "none":
+                                    confirmed = await verify_hit_fresh(u, proxy_mode, gateway_url, proxy_list)
+                                if confirmed:
+                                    statuses[u] = ("AVAILABLE", now_t)
+                                    if u not in alerted:
+                                        alerted.add(u)
+                                        sys.stdout.write("\a")
+                                        sys.stdout.flush()
+                                        watch_writer.queue_hit(u)
+                                        watch_writer.maybe_flush(force=True)
+                                        if wh_url:
+                                            await send_instant_hit_webhook(wh_url, u, "watchlist")
+                                else:
+                                    statuses[u] = ("taken", now_t)
                             else:
                                 statuses[u] = ("taken", now_t)
                         elif resp.status_code == 429:
@@ -1334,9 +1612,9 @@ async def run_watchlist_monitor(targets: List[str], interval_sec: int, cfg: dict
                             statuses[u] = (f"http {resp.status_code}", now_t)
                     except Exception as exc:
                         statuses[u] = (type(exc).__name__, datetime.now().strftime("%H:%M:%S"))
-                    live.update(render_watch())
+                    live.refresh()
                     if not stop_event.is_set():
-                        await asyncio.sleep(1.2)
+                        await asyncio.sleep(1.0)
 
                 for _ in range(interval_sec):
                     if stop_event.is_set():
@@ -1347,6 +1625,7 @@ async def run_watchlist_monitor(targets: List[str], interval_sec: int, cfg: dict
             loop.remove_signal_handler(signal.SIGINT)
         except NotImplementedError:
             pass
+        await close_client(client, is_curl)
 
 
 def render_header(cfg: dict) -> None:
@@ -1356,11 +1635,11 @@ def render_header(cfg: dict) -> None:
     gw_masked = mask_url(cfg.get("gateway_url", ""))
     wh_masked = mask_url(cfg.get("webhook_url", ""))
     plist_len = len(load_proxy_list())
-    file_count, saved_hits = count_saved_results()
-    hist_total = count_checked_history_total()
+    file_count, saved_hits, hist_total = get_cached_stats()
+    burst = int(cfg.get("burst_per_ip", 3))
 
     if proxy_mode == "gateway":
-        proxy_val = f"[{C_OK}]gateway[/{C_OK}] [{C_MUTED}]({gw_masked})[/{C_MUTED}]"
+        proxy_val = f"[{C_OK}]gateway[/{C_OK}] [{C_MUTED}]({gw_masked} • burst {burst})[/{C_MUTED}]"
     elif proxy_mode == "list":
         proxy_val = f"[{C_OK}]list[/{C_OK}] [{C_MUTED}]({plist_len} proxies)[/{C_MUTED}]"
     else:
@@ -1372,21 +1651,27 @@ def render_header(cfg: dict) -> None:
         else f"[{C_MUTED}]off[/{C_MUTED}]"
     )
 
+    eng_bits = [
+        f"[{C_OK}]curl_cffi[/{C_OK}]" if HAS_CURL_CFFI else f"[{C_WARN}]httpx[/{C_WARN}]",
+        f"[{C_OK}]uvloop[/{C_OK}]" if HAS_UVLOOP else f"[{C_MUTED}]asyncio[/{C_MUTED}]",
+    ]
+
     grid = Table.grid(padding=(0, 2))
     grid.add_column(style=C_MUTED, width=9)
     grid.add_column()
+    grid.add_row("engine", " + ".join(eng_bits))
     grid.add_row("proxy", proxy_val)
     grid.add_row("webhook", wh_val)
     grid.add_row(
         "saved",
-        f"[bold white]{saved_hits:,}[/bold white] [{C_MUTED}]hits across[/{C_MUTED}] "
+        f"[bold white]{saved_hits:,}[/bold white] [{C_MUTED}]hits in[/{C_MUTED}] "
         f"[bold white]{file_count}[/bold white] [{C_MUTED}]files  •  {hist_total:,} checked[/{C_MUTED}]",
     )
 
     console.print(
         Panel(
             grid,
-            title=f"[bold {C_ACCENT}]dc-checker[/bold {C_ACCENT}] [{C_MUTED}]v3[/{C_MUTED}]",
+            title=f"[bold {C_ACCENT}]dc-checker[/bold {C_ACCENT}] [{C_MUTED}]v4[/{C_MUTED}]",
             title_align="left",
             border_style=C_BORDER,
             box=box.ROUNDED,
@@ -1420,26 +1705,33 @@ def prompt_charset(length: int) -> Tuple[str, str, str]:
 
     while True:
         raw = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] charset: ").strip().lower()
-        if raw == "all":
-            picked_keys = ["1", "2", "3", "4"]
-        else:
-            picked_keys = []
-            for ch in raw:
-                if ch in CHARSET_OPTIONS and ch not in picked_keys:
-                    picked_keys.append(ch)
-            picked_keys.sort(key=int)
+        res = parse_charset_selection(raw)
+        if res is not None:
+            return res
 
-        if not picked_keys:
-            console.print(f"[{C_ERR}]pick at least one of 1, 2, 3, 4[/{C_ERR}]")
-            continue
-        if picked_keys == ["4"]:
-            console.print(f"[{C_ERR}]periods alone are invalid (.. is banned)[/{C_ERR}]")
-            continue
 
-        slugs = [CHARSET_OPTIONS[k][0] for k in picked_keys]
-        labels = [CHARSET_OPTIONS[k][1] for k in picked_keys]
-        chars = "".join(CHARSET_OPTIONS[k][2] for k in picked_keys)
-        return chars, ", ".join(labels), "-".join(slugs)
+def parse_charset_selection(raw: str) -> Optional[Tuple[str, str, str]]:
+    s = raw.strip().lower()
+    if s == "all":
+        picked_keys = ["1", "2", "3", "4"]
+    else:
+        picked_keys = []
+        for ch in s:
+            if ch in CHARSET_OPTIONS and ch not in picked_keys:
+                picked_keys.append(ch)
+        picked_keys.sort(key=int)
+
+    if not picked_keys:
+        console.print(f"[{C_ERR}]pick at least one of 1, 2, 3, 4[/{C_ERR}]")
+        return None
+    if picked_keys == ["4"]:
+        console.print(f"[{C_ERR}]periods alone are invalid (.. is banned)[/{C_ERR}]")
+        return None
+
+    slugs = [CHARSET_OPTIONS[k][0] for k in picked_keys]
+    labels = [CHARSET_OPTIONS[k][1] for k in picked_keys]
+    chars = "".join(CHARSET_OPTIONS[k][2] for k in picked_keys)
+    return chars, ", ".join(labels), "-".join(slugs)
 
 
 def prompt_count(remaining: int, total_possible: int, already_n: int, proxy_mode: str) -> int:
@@ -1475,8 +1767,8 @@ def prompt_pattern() -> Optional[Tuple[str, List[str]]]:
         tbl.add_row(k, mask, desc)
 
     legend = (
-        f"[{C_MUTED}]tokens (UPPERCASE): C=consonant  V=vowel  L=letter  D=digit  W=a-z0-9  A=all\n"
-        f"literals (lowercase): any a-z 0-9 _ .   (example: x_LL or CVC_)[/{C_MUTED}]"
+        f"[{C_MUTED}]tokens (UPPER): K=clean consonant  C=all consonant  V=vowel  L=letter  D=digit  W=a-z0-9  A=all\n"
+        f"literals (lower): any a-z 0-9 _ .   (example: KVKV, x_LL, KVK_)[/{C_MUTED}]"
     )
     console.print(
         Panel(
@@ -1488,7 +1780,7 @@ def prompt_pattern() -> Optional[Tuple[str, List[str]]]:
             width=w,
         )
     )
-    raw = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] preset (1-5) or custom mask (blank to cancel): ").strip()
+    raw = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] preset (1-6) or custom mask (blank to cancel): ").strip()
     if not raw:
         return None
     mask = PATTERN_PRESETS[raw][0] if raw in PATTERN_PRESETS else raw
@@ -1498,6 +1790,26 @@ def prompt_pattern() -> Optional[Tuple[str, List[str]]]:
         pause()
         return None
     return mask, slots
+
+
+def load_wordlist_file(path: Path) -> Tuple[List[str], int, str]:
+    slug = re.sub(r"[^a-z0-9_-]+", "_", path.stem.lower()).strip("_") or "list"
+    profile_key = f"wordlist_{slug}"
+    valid_pool: List[str] = []
+    seen: Set[str] = set()
+    skipped_invalid = 0
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        ok, clean, _ = validate_username(s)
+        if not ok:
+            skipped_invalid += 1
+            continue
+        if clean not in seen:
+            seen.add(clean)
+            valid_pool.append(clean)
+    return valid_pool, skipped_invalid, profile_key
 
 
 def prompt_wordlist(proxy_mode: str) -> Optional[Tuple[List[str], BatchMeta]]:
@@ -1532,25 +1844,8 @@ def prompt_wordlist(proxy_mode: str) -> Optional[Tuple[List[str], BatchMeta]]:
         pause()
         return None
 
-    slug = re.sub(r"[^a-z0-9_-]+", "_", path.stem.lower()).strip("_") or "list"
-    profile_key = f"wordlist_{slug}"
+    valid_pool, skipped_invalid, profile_key = load_wordlist_file(path)
     already = load_checked_history(profile_key)
-
-    valid_pool: List[str] = []
-    seen: Set[str] = set()
-    skipped_invalid = 0
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = raw.strip()
-        if not s or s.startswith("#"):
-            continue
-        ok, clean, _ = validate_username(s)
-        if not ok:
-            skipped_invalid += 1
-            continue
-        if clean not in seen:
-            seen.add(clean)
-            valid_pool.append(clean)
-
     remaining = [u for u in valid_pool if u not in already]
     if not remaining:
         console.print(f"[{C_WARN}]no unchecked valid usernames left in {path.name}[/{C_WARN}]")
@@ -1623,21 +1918,24 @@ def results_viewer() -> None:
             return
         if pick.isdigit() and 1 <= int(pick) <= len(file_hits):
             fpath, hits = file_hits[int(pick) - 1]
-            console.print(Rule(f"[bold white]{fpath.name}[/bold white] ({len(hits)})", style=C_BORDER))
-            if not hits:
+            ranked = sort_by_rarity(hits)
+            console.print(Rule(f"[bold white]{fpath.name}[/bold white] ({len(ranked)} sorted best-first)", style=C_BORDER))
+            if not ranked:
                 console.print(f"  [{C_MUTED}]empty[/{C_MUTED}]")
                 pause()
                 continue
-            preview = hits[-80:]
-            if len(hits) > 80:
-                console.print(f"  [{C_MUTED}]showing latest 80 of {len(hits)}:[/{C_MUTED}]")
+            preview = ranked[:80]
+            if len(ranked) > 80:
+                console.print(f"  [{C_MUTED}]showing top 80 of {len(ranked)}:[/{C_MUTED}]")
             for h in preview:
-                console.print(f"  [{C_OK}]+[/{C_OK}] {h}")
+                tier, _ = score_username(h)
+                t_col = C_GOLD if tier == "S" else (C_OK if tier == "A" else C_ACCENT)
+                console.print(f"  [bold {t_col}][{tier}][/bold {t_col}] {h}")
             act = console.input(
                 f"\n[{C_MUTED}]press c to copy all to clipboard, or enter to go back:[/{C_MUTED}] "
             ).strip().lower()
             if act == "c":
-                ok, msg = copy_to_clipboard("\n".join(hits) + "\n")
+                ok, msg = copy_to_clipboard("\n".join(ranked) + "\n")
                 console.print(f"  [{C_OK if ok else C_ERR}]{msg}[/{C_OK if ok else C_ERR}]")
                 pause()
 
@@ -1648,10 +1946,14 @@ def settings_menu(cfg: dict) -> None:
         w = ui_width()
         proxy_count = len(load_proxy_list())
         pm = cfg.get("proxy_mode", "none")
-        gw_w = cfg.get("concurrency_gateway", 10)
+        gw_w = cfg.get("concurrency_gateway", 15)
         pl_w = cfg.get("concurrency_list", 5)
+        burst = int(cfg.get("burst_per_ip", 3))
+        max_mb = float(cfg.get("max_mb_per_batch", 0.0))
+        price = float(cfg.get("price_per_gb", 1.0))
         dv = "on" if cfg.get("double_verify", True) else "off"
         ih = "on" if cfg.get("instant_hit_webhook", False) else "off"
+        cap_str = f"{max_mb:.1f} MB" if max_mb > 0 else "unlimited"
 
         stbl = Table.grid(padding=(0, 2))
         stbl.add_column(style=C_MUTED, width=18)
@@ -1660,9 +1962,9 @@ def settings_menu(cfg: dict) -> None:
         stbl.add_row("gateway", mask_url(cfg.get("gateway_url", "")))
         stbl.add_row("proxies.txt", f"{proxy_count} valid loaded")
         stbl.add_row("webhook", mask_url(cfg.get("webhook_url", "")))
-        stbl.add_row("workers", f"gateway={gw_w}  •  list={pl_w}")
-        stbl.add_row("double-verify", dv)
-        stbl.add_row("instant hit ping", ih)
+        stbl.add_row("workers / burst", f"gateway={gw_w} (burst {burst}/IP)  •  list={pl_w}")
+        stbl.add_row("budget guard", f"cap={cap_str}  •  rate=${price:.2f}/GB")
+        stbl.add_row("verify / live ping", f"double-verify={dv}  •  instant-ping={ih}")
 
         console.print(
             Panel(
@@ -1682,11 +1984,12 @@ def settings_menu(cfg: dict) -> None:
         mtbl.add_row("2", "Configure rotating gateway (DataImpulse / IPRoyal)")
         mtbl.add_row("3", "Set Discord webhook URL")
         mtbl.add_row("4", "Test Discord webhook")
-        mtbl.add_row("5", "Test current proxy / Discord connection")
+        mtbl.add_row("5", "Test current proxy / Chrome TLS connection")
         mtbl.add_row("6", "Validate all proxies in proxies.txt (+ prune dead)")
-        mtbl.add_row("7", "Change worker speed (concurrency)")
-        mtbl.add_row("8", f"Toggle double-verify hits (currently {dv})")
-        mtbl.add_row("9", f"Toggle instant webhook ping per hit (currently {ih})")
+        mtbl.add_row("7", "Tune workers & HTTP/2 burst-per-IP (saves ~65% bandwidth)")
+        mtbl.add_row("8", "Set bandwidth MB cap & $/GB cost rate")
+        mtbl.add_row("9", f"Toggle smart double-verify (currently {dv})")
+        mtbl.add_row("i", f"Toggle instant webhook ping per hit (currently {ih})")
         mtbl.add_row("0", "Clear checked history")
         mtbl.add_row("b", f"[{C_MUTED}]back[/{C_MUTED}]")
         console.print(Panel(mtbl, border_style=C_BORDER, box=box.ROUNDED, width=w, padding=(0, 1)))
@@ -1757,7 +2060,7 @@ def settings_menu(cfg: dict) -> None:
                 console.print(f"[{C_ERR}]set webhook URL first[/{C_ERR}]")
                 pause()
                 continue
-            ok, msg = asyncio.run(send_webhook_test(cfg["webhook_url"], cfg))
+            ok, msg = run_coro(send_webhook_test(cfg["webhook_url"], cfg))
             console.print(f"[{C_OK if ok else C_ERR}]{msg}[/{C_OK if ok else C_ERR}]")
             pause()
 
@@ -1769,7 +2072,7 @@ def settings_menu(cfg: dict) -> None:
             elif mode == "list":
                 pl = load_proxy_list()
                 p_url = pl[0] if pl else None
-            st, ms, note = asyncio.run(probe_single_proxy(p_url))
+            st, ms, note = run_coro(probe_single_proxy(p_url))
             col = C_OK if st == "OK" else (C_WARN if st == "429" else C_ERR)
             console.print(f"[{col}]{st}[/{col}]  {ms}ms  ({note})")
             pause()
@@ -1781,7 +2084,7 @@ def settings_menu(cfg: dict) -> None:
                 pause()
                 continue
             console.print(f"[{C_MUTED}]testing {len(urls)} proxies against Discord...[/{C_MUTED}]")
-            results = asyncio.run(validate_all_proxies(urls))
+            results = run_coro(validate_all_proxies(urls))
             tbl = Table(box=box.SIMPLE, width=w, show_edge=False)
             tbl.add_column("#", style=C_MUTED, width=4)
             tbl.add_column("proxy", style="white")
@@ -1797,16 +2100,21 @@ def settings_menu(cfg: dict) -> None:
             console.print(tbl)
             dead_n = len(urls) - len(alive)
             if dead_n > 0:
-                ans = console.input(f"[{C_WARN}]remove {dead_n} dead proxy(s) from proxies.txt? (y/N): [/{C_WARN}]").strip().lower()
+                ans = console.input(
+                    f"[{C_WARN}]remove {dead_n} dead proxy(s) from proxies.txt? (y/N): [/{C_WARN}]"
+                ).strip().lower()
                 if ans == "y":
                     save_proxy_list(alive)
                     console.print(f"[{C_OK}]kept {len(alive)} working proxies[/{C_OK}]")
             pause()
 
         elif choice == "7":
-            gw = console.input(f"  gateway workers [{gw_w}]: ").strip()
-            if gw.isdigit() and 1 <= int(gw) <= 50:
+            gw = console.input(f"  gateway workers [{gw_w}, recommended 12-30]: ").strip()
+            if gw.isdigit() and 1 <= int(gw) <= 100:
                 cfg["concurrency_gateway"] = int(gw)
+            b_in = console.input(f"  HTTP/2 checks per IP before rotate [{burst}, 1-10, rec 3]: ").strip()
+            if b_in.isdigit() and 1 <= int(b_in) <= 10:
+                cfg["burst_per_ip"] = int(b_in)
             pl = console.input(f"  list workers [{pl_w}]: ").strip()
             if pl.isdigit() and 1 <= int(pl) <= 30:
                 cfg["concurrency_list"] = int(pl)
@@ -1815,13 +2123,34 @@ def settings_menu(cfg: dict) -> None:
             pause()
 
         elif choice == "8":
+            cap_in = console.input(f"  max MB per batch (0 = unlimited) [{max_mb:.1f}]: ").strip()
+            if cap_in:
+                try:
+                    v = float(cap_in)
+                    if v >= 0:
+                        cfg["max_mb_per_batch"] = v
+                except ValueError:
+                    pass
+            pr_in = console.input(f"  proxy cost $/GB [{price:.2f}]: ").strip()
+            if pr_in:
+                try:
+                    v = float(pr_in)
+                    if v >= 0:
+                        cfg["price_per_gb"] = v
+                except ValueError:
+                    pass
+            save_config(cfg)
+            console.print(f"[{C_OK}]budget settings updated[/{C_OK}]")
+            pause()
+
+        elif choice == "9":
             cfg["double_verify"] = not bool(cfg.get("double_verify", True))
             save_config(cfg)
             st_lbl = "on" if cfg["double_verify"] else "off"
             console.print(f"[{C_OK}]double-verify set to {st_lbl}[/{C_OK}]")
             pause()
 
-        elif choice == "9":
+        elif choice == "i":
             cfg["instant_hit_webhook"] = not bool(cfg.get("instant_hit_webhook", False))
             save_config(cfg)
             st_lbl = "on" if cfg["instant_hit_webhook"] else "off"
@@ -1835,6 +2164,7 @@ def settings_menu(cfg: dict) -> None:
                 for f in HISTORY_DIR.glob("*.checked"):
                     f.unlink(missing_ok=True)
                     removed += 1
+                invalidate_stats_cache()
                 console.print(f"[{C_OK}]cleared {removed} file(s)[/{C_OK}]")
             pause()
 
@@ -1862,6 +2192,10 @@ def print_summary(
     tbl.add_row("checked", f"{checked_n:,} in {res.elapsed_sec:.1f}s ({rps:.1f}/s • {res.avg_ms}ms)")
     tbl.add_row("available", f"[bold {C_OK}]{avail_n:,}[/bold {C_OK}] [{C_MUTED}]({hit_pct:.1f}%)[/{C_MUTED}]")
     tbl.add_row("taken", f"{len(res.taken):,}")
+    tbl.add_row(
+        "bandwidth",
+        f"~{res.mb_used:.2f} MB  •  ${res.est_cost_usd:.4f}  •  {res.tunnels_opened} tunnel(s)",
+    )
     if res.invalid:
         tbl.add_row("invalid", f"[{C_WARN}]{len(res.invalid):,}[/{C_WARN}]")
     if res.rate_limited or res.errors:
@@ -1870,6 +2204,9 @@ def print_summary(
         "saved",
         f"results/{filepath.name}  ([{C_OK}]+{new_saved}[/{C_OK}] new • {total_saved:,} total)",
     )
+    if res.available:
+        top_preview = ", ".join(f"[{score_username(u)[0]}] {u}" for u in res.available[:8])
+        tbl.add_row("top hits", f"[bold {C_OK}]{top_preview}[/bold {C_OK}]")
     if res.stopped_early and res.stop_reason:
         tbl.add_row("notice", f"[{C_WARN}]{res.stop_reason}[/{C_WARN}]")
 
@@ -1886,9 +2223,159 @@ def print_summary(
     )
 
 
+def execute_batch_and_report(
+    candidates: List[str],
+    meta: BatchMeta,
+    cfg: dict,
+    workers_override: Optional[int] = None,
+    burst_override: Optional[int] = None,
+    max_mb_override: Optional[float] = None,
+) -> None:
+    console.print("")
+    res, writer = run_coro(
+        run_batch(
+            candidates,
+            meta,
+            cfg,
+            workers_override=workers_override,
+            burst_override=burst_override,
+            max_mb_override=max_mb_override,
+        )
+    )
+    print_summary(meta, res, writer.filepath, writer.new_saved, writer.total_saved)
+
+    if cfg.get("webhook_url"):
+        ok, msg = run_coro(
+            send_webhook_report(
+                cfg["webhook_url"], meta, res, writer.filepath, writer.new_saved, writer.total_saved
+            )
+        )
+        col = C_OK if ok else C_ERR
+        console.print(f"  [{col}]webhook: {msg}[/{col}]")
+
+
+def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
+    proxy_mode = cfg.get("proxy_mode", "none")
+
+    if args.watch:
+        targets: List[str] = []
+        for p in args.watch.split(","):
+            if not p.strip():
+                continue
+            ok, clean, err = validate_username(p)
+            if ok and clean not in targets:
+                targets.append(clean)
+            elif not ok:
+                console.print(f"[{C_ERR}]skip {p.strip()}: {err}[/{C_ERR}]")
+        if not targets:
+            return True
+        min_iv = 30 if proxy_mode == "none" else 15
+        iv = max(min_iv, int(args.interval or 60))
+        run_coro(run_watchlist_monitor(targets[:10], iv, cfg))
+        return True
+
+    candidates: List[str] = []
+    meta: Optional[BatchMeta] = None
+
+    if args.check:
+        seen: Set[str] = set()
+        for p in args.check.split(","):
+            if not p.strip():
+                continue
+            ok, clean, err = validate_username(p)
+            if ok and clean not in seen:
+                seen.add(clean)
+                candidates.append(clean)
+            elif not ok:
+                console.print(f"[{C_ERR}]skip {p.strip()}: {err}[/{C_ERR}]")
+        if not candidates:
+            return True
+        meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", len(candidates), proxy_mode, True)
+
+    elif args.pattern:
+        ok, slots, err = parse_pattern(args.pattern)
+        if not ok:
+            console.print(f"[{C_ERR}]{err}[/{C_ERR}]")
+            return True
+        safe_mask = re.sub(r"[^A-Za-z0-9_.-]+", "", args.pattern)
+        profile_key = f"pattern_{safe_mask}"
+        already = load_checked_history(profile_key)
+        count = max(1, int(args.count or 25))
+        candidates, _, _ = generate_pattern_candidates(slots, count, already)
+        if not candidates:
+            console.print(f"[{C_WARN}]no unchecked candidates remaining for {args.pattern}[/{C_WARN}]")
+            return True
+        meta = BatchMeta(f"Pattern ({args.pattern})", f"Mask {args.pattern}", profile_key, len(candidates), proxy_mode, False)
+
+    elif args.length:
+        length = int(args.length)
+        if not (2 <= length <= 32):
+            console.print(f"[{C_ERR}]--length must be 2-32[/{C_ERR}]")
+            return True
+        parsed_cs = parse_charset_selection(args.charset or "1")
+        if parsed_cs is None:
+            return True
+        charset, charset_label, charset_slug = parsed_cs
+        profile_key = f"{length}char_{charset_slug}"
+        already = load_checked_history(profile_key)
+        count = max(1, int(args.count or 25))
+        candidates, _, _ = generate_candidates(length, charset, count, already)
+        if not candidates:
+            console.print(f"[{C_WARN}]no unchecked candidates remaining[/{C_WARN}]")
+            return True
+        meta = BatchMeta(f"{length}-character", charset_label, profile_key, len(candidates), proxy_mode, False)
+
+    elif args.wordlist:
+        path = Path(args.wordlist).expanduser()
+        if not path.is_file():
+            console.print(f"[{C_ERR}]file not found: {path}[/{C_ERR}]")
+            return True
+        valid_pool, _, profile_key = load_wordlist_file(path)
+        already = load_checked_history(profile_key)
+        remaining = [u for u in valid_pool if u not in already]
+        if not remaining:
+            console.print(f"[{C_WARN}]no unchecked names left in {path.name}[/{C_WARN}]")
+            return True
+        count = max(1, min(int(args.count or len(remaining)), len(remaining)))
+        candidates = remaining[:count]
+        meta = BatchMeta(f"Wordlist ({path.name})", "File", profile_key, len(candidates), proxy_mode, False)
+    else:
+        return False
+
+    assert meta is not None
+    execute_batch_and_report(
+        candidates,
+        meta,
+        cfg,
+        workers_override=args.workers,
+        burst_override=args.burst,
+        max_mb_override=args.max_mb,
+    )
+    return True
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="dc-checker", description="High-throughput Discord username checker")
+    p.add_argument("--check", help="Comma-separated specific usernames to check")
+    p.add_argument("--pattern", help="Pattern mask (e.g. KVKV, KVCKV, L.LL, x_LL)")
+    p.add_argument("--length", type=int, help="Random username length (2-32)")
+    p.add_argument("--charset", default="1", help="Charset keys for --length (e.g. 1, 12, 123, all)")
+    p.add_argument("--wordlist", help="Path to .txt wordlist file")
+    p.add_argument("--watch", help="Comma-separated usernames to monitor for drops")
+    p.add_argument("--interval", type=int, default=60, help="Watchlist poll interval in seconds")
+    p.add_argument("--count", type=int, help="Number of usernames to check")
+    p.add_argument("--workers", type=int, help="Override worker concurrency")
+    p.add_argument("--burst", type=int, help="Override HTTP/2 checks per IP before rotating (1-10)")
+    p.add_argument("--max-mb", type=float, dest="max_mb", help="Hard proxy bandwidth cap in MB")
+    return p
+
+
 def main() -> None:
     ensure_dirs()
     cfg = load_config()
+    args = build_arg_parser().parse_args()
+    if handle_cli_args(args, cfg):
+        return
 
     while True:
         render_header(cfg)
@@ -1904,13 +2391,13 @@ def main() -> None:
         menu.add_row("2", "3-character", "multi-choice charset + count")
         menu.add_row("3", "4-character", "multi-choice charset + count")
         menu.add_row("4", "Specific username(s)", "instant check (comma-separated)")
-        menu.add_row("5", "Pattern / Pronounceable", "CVCV, CVCCV, L.LL, custom masks")
+        menu.add_row("5", "Pattern / Pronounceable", "KVKV, KVCKV, L.LL, custom masks")
         menu.add_row("6", "Wordlist file", "scan .txt list with auto-resume")
         menu.add_row("7", "Watchlist monitor", "poll targets + instant drop alert")
         menu.add_row("8", "Custom length (5-32)", "any valid Discord length")
         menu.add_row("", "", "")
-        menu.add_row("r", "Results", "view saved .txt files + wl-copy")
-        menu.add_row("s", "Settings", "proxy, webhook, validator, speed")
+        menu.add_row("r", "Results", "ranked hits [S/A/B/C] + wl-copy")
+        menu.add_row("s", "Settings", "proxy, burst, MB cap, webhook, speed")
         menu.add_row("q", "Quit", "")
 
         console.print(
@@ -1954,7 +2441,7 @@ def main() -> None:
             min_iv = 30 if proxy_mode == "none" else 15
             raw_iv = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] interval seconds (min {min_iv}, default 60): ").strip()
             iv = int(raw_iv) if raw_iv.isdigit() and int(raw_iv) >= min_iv else 60
-            asyncio.run(run_watchlist_monitor(targets, iv, cfg))
+            run_coro(run_watchlist_monitor(targets, iv, cfg))
             pause()
             continue
 
@@ -2063,22 +2550,7 @@ def main() -> None:
             continue
 
         assert meta is not None
-        console.print("")
-        res = asyncio.run(run_batch(candidates, meta, cfg))
-
-        if not meta.is_specific and res.checked_ok:
-            append_checked_history(meta.profile_key, res.checked_ok)
-
-        filepath, new_saved, total_saved = save_results_txt(meta, res)
-        print_summary(meta, res, filepath, new_saved, total_saved)
-
-        if cfg.get("webhook_url"):
-            ok, msg = asyncio.run(
-                send_webhook_report(cfg["webhook_url"], meta, res, filepath, new_saved, total_saved)
-            )
-            col = C_OK if ok else C_ERR
-            console.print(f"  [{col}]webhook: {msg}[/{col}]")
-
+        execute_batch_and_report(candidates, meta, cfg)
         pause()
 
 

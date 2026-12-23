@@ -1,2 +1,4 @@
+curl_cffi>=0.15.0
 httpx[http2,socks]>=0.28.0
 rich>=14.0.0
+uvloop>=0.22.1; sys_platform != "win32"
