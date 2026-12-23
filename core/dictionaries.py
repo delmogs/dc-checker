@@ -696,6 +696,61 @@ def get_dictionary_stats(skip_burned: bool = True) -> List[Dict[str, object]]:
     return rows
 
 
+def estimate_dictionary_pool(
+    category_id: str,
+    min_len: int = 2,
+    max_len: int = 32,
+    variant_mode: str = "exact",
+    ignore_taken: bool = False,
+    skip_burned: bool = True,
+) -> Tuple[int, int, str]:
+    '''Return (total_pool, remaining_unchecked, error) without materializing huge variant lists.'''
+    from core.cache import get_blocked_set
+    base, err = get_base_words(category_id)
+    if err:
+        return 0, 0, err
+
+    lo = max(2, min(min_len, 32))
+    hi = max(lo, min(max_len, 32))
+    filtered = [w for w in base if lo <= len(w) <= hi]
+    if not filtered:
+        return 0, 0, f"no words in {category_id} matching length {lo}-{hi}"
+
+    blocked = get_blocked_set(include_taken=not ignore_taken, include_available=True)
+    if skip_burned and variant_mode == "exact":
+        blocked = blocked | BURNED_EXACT_WORDS
+
+    if variant_mode == "exact":
+        total = len(filtered)
+        rem = sum(1 for w in filtered if w not in blocked)
+        return total, rem, ""
+    if variant_mode == "suffix_underscore":
+        valid = [f"{w}_" for w in filtered if len(w) < 32]
+        return len(valid), sum(1 for u in valid if u not in blocked), ""
+    if variant_mode == "prefix_underscore":
+        valid = [f"_{w}" for w in filtered if len(w) < 32]
+        return len(valid), sum(1 for u in valid if u not in blocked), ""
+    if variant_mode == "suffix_dot":
+        valid = [f"{w}." for w in filtered if len(w) < 32]
+        return len(valid), sum(1 for u in valid if u not in blocked), ""
+    if variant_mode == "clean_mix":
+        total = 0
+        rem = 0
+        for w in filtered:
+            total += 1
+            if w not in blocked:
+                rem += 1
+            if len(w) < 32:
+                for cand in (f"{w}_", f"_{w}", f"{w}."):
+                    total += 1
+                    if cand not in blocked:
+                        rem += 1
+        return total, rem, ""
+
+    pool = apply_word_variants(filtered, variant_mode)
+    return len(pool), sum(1 for u in pool if u not in blocked), ""
+
+
 def get_dictionary_candidates(
     category_id: str,
     count: int,
@@ -705,6 +760,7 @@ def get_dictionary_candidates(
     shuffle: bool = True,
     ignore_taken: bool = False,
     skip_burned: bool = True,
+    check_all: bool = False,
 ) -> Tuple[List[str], int, int, str, str]:
     from core.cache import get_blocked_set
     base, err = get_base_words(category_id)
@@ -729,5 +785,7 @@ def get_dictionary_candidates(
 
     if shuffle:
         random.shuffle(remaining)
+    if check_all or count <= 0:
+        return remaining, len(pool), len(remaining), profile_key, ""
     pick = remaining[: max(1, count)]
     return pick, len(pool), len(remaining), profile_key, ""

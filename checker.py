@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-dc-checker v0.6.0-beta - High-throughput Discord username checker.
+dc-checker v0.7.0-beta - High-throughput Discord username checker.
 Dual interface: sleek Rich Terminal UI + zero-dependency localhost Desktop GUI.
-Engine: curl_cffi (Chrome TLS/HTTP2) + uvloop + Global SQLite Taken Cache + English dictionaries.
+Engine: curl_cffi (Chrome TLS/HTTP2) + uvloop + Global SQLite Cache + Streaming Exhaustive Mode.
 """
 
 import argparse
 import re
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterable, List, Optional
 
 from core.cache import get_cache_counts, reset_taken
 from core.config import VERSION, ensure_dirs, load_config
@@ -17,11 +17,17 @@ from core.dictionaries import get_category_meta, get_dictionary_candidates
 from core.engine import BatchMeta
 from core.generators import (
     VARIANT_MODES,
+    count_blocked_for_length,
+    count_blocked_for_pattern,
+    count_pattern_combinations,
     filter_specific_usernames,
     generate_candidates,
     generate_pattern_candidates,
+    iter_length_candidates,
+    iter_pattern_candidates,
     load_checked_history,
     load_wordlist_file,
+    max_valid_combinations,
     parse_charset_selection,
     parse_pattern,
     validate_username,
@@ -61,6 +67,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--watch", help="Comma-separated usernames to monitor for drops")
     p.add_argument("--interval", type=int, default=60, help="Watchlist poll interval in seconds")
     p.add_argument("--count", type=int, help="Number of usernames to check")
+    p.add_argument("--all", dest="check_all", action="store_true", help="Check ALL remaining possible combinations for the selected mode")
     p.add_argument("--workers", type=int, help="Override worker concurrency")
     p.add_argument("--burst", type=int, help="Override HTTP/2 checks per IP before rotating (1-15)")
     p.add_argument("--max-mb", type=float, dest="max_mb", help="Hard proxy bandwidth cap in MB")
@@ -101,13 +108,14 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
         execute_watchlist_tui(targets[:10], max(min_iv, int(args.interval or 60)), cfg)
         return True
 
-    candidates: List[str] = []
+    candidates: Iterable[str] = []
+    total_expected = 0
     meta: Optional[BatchMeta] = None
 
     if args.dict_cat:
         cat_id = args.dict_cat.strip().lower()
-        count = max(1, int(args.count or 100))
-        candidates, _, rem, pkey, err = get_dictionary_candidates(
+        count = 0 if args.check_all else max(1, int(args.count or 100))
+        cands, _, rem, pkey, err = get_dictionary_candidates(
             cat_id,
             count,
             min_len=args.min_len,
@@ -116,30 +124,35 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
             shuffle=True,
             ignore_taken=args.force,
             skip_burned=not args.include_burned,
+            check_all=args.check_all,
         )
         if err:
             console.print(f"[{C_ERR}]{err}[/{C_ERR}]")
             return True
-        if not candidates or rem <= 0:
+        if not cands or rem <= 0:
             console.print(f"[{C_WARN}]0 unchecked words left for {cat_id} (try --variant clean_mix, --force, or --reset-taken)[/{C_WARN}]")
             return True
+        candidates = cands
+        total_expected = len(cands)
         cat_meta = get_category_meta(cat_id)
         cat_name = cat_meta["name"] if cat_meta else cat_id
         var_lbl = VARIANT_MODES.get(args.variant, ("Exact", ""))[0]
-        meta = BatchMeta(f"Dictionary ({cat_name})", f"{var_lbl} • {args.min_len}-{args.max_len}ch", pkey, len(candidates), proxy_mode, False)
+        meta = BatchMeta(f"Dictionary ({cat_name})", f"{var_lbl} • {args.min_len}-{args.max_len}ch", pkey, total_expected, proxy_mode, False)
 
     elif args.check:
         raw_parts = [p.strip() for p in args.check.split(",") if p.strip()]
-        candidates, skipped_taken, skipped_invalid = filter_specific_usernames(raw_parts, force_recheck=args.force)
+        cands, skipped_taken, skipped_invalid = filter_specific_usernames(raw_parts, force_recheck=args.force)
         for bad_u, reason in skipped_invalid:
             console.print(f"[{C_ERR}]skip {bad_u}: {reason}[/{C_ERR}]")
         if skipped_taken:
             preview = ", ".join(skipped_taken[:6])
             more = f" +{len(skipped_taken) - 6} more" if len(skipped_taken) > 6 else ""
             console.print(f"[{C_WARN}]skipped {len(skipped_taken)} already-taken ({preview}{more}) — pass --force to re-check[/{C_WARN}]")
-        if not candidates:
+        if not cands:
             return True
-        meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", len(candidates), proxy_mode, True)
+        candidates = cands
+        total_expected = len(cands)
+        meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", total_expected, proxy_mode, True)
 
     elif args.pattern:
         ok, slots, err = parse_pattern(args.pattern)
@@ -149,12 +162,29 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
         safe_mask = re.sub(r"[^A-Za-z0-9_.-]+", "", args.pattern)
         pkey = f"pattern_{safe_mask}"
         already = load_checked_history(pkey, include_taken=not args.force)
-        count = max(1, int(args.count or 25))
-        candidates, _, _ = generate_pattern_candidates(slots, count, already)
-        if not candidates:
+        total_possible = count_pattern_combinations(slots)
+        matched_n = count_blocked_for_pattern(slots, already)
+        remaining = max(0, total_possible - matched_n)
+        if remaining <= 0:
             console.print(f"[{C_WARN}]no unchecked candidates remaining for {args.pattern}[/{C_WARN}]")
             return True
-        meta = BatchMeta(f"Pattern ({args.pattern})", f"Mask {args.pattern}", pkey, len(candidates), proxy_mode, False)
+        if args.check_all:
+            if total_possible <= 150000:
+                cands, _, _ = generate_pattern_candidates(slots, remaining, already)
+                candidates = cands
+                total_expected = len(cands)
+            else:
+                candidates = iter_pattern_candidates(slots, already)
+                total_expected = remaining
+        else:
+            count = max(1, min(int(args.count or 25), remaining))
+            cands, _, _ = generate_pattern_candidates(slots, count, already)
+            candidates = cands
+            total_expected = len(cands)
+        if total_expected <= 0:
+            console.print(f"[{C_WARN}]no unchecked candidates remaining for {args.pattern}[/{C_WARN}]")
+            return True
+        meta = BatchMeta(f"Pattern ({args.pattern})", f"Mask {args.pattern}", pkey, total_expected, proxy_mode, False)
 
     elif args.length:
         length = int(args.length)
@@ -168,12 +198,29 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
         charset, charset_label, charset_slug = parsed_cs
         pkey = f"{length}char_{charset_slug}"
         already = load_checked_history(pkey, include_taken=not args.force)
-        count = max(1, int(args.count or 25))
-        candidates, _, _ = generate_candidates(length, charset, count, already)
-        if not candidates:
+        total_possible = max_valid_combinations(length, charset)
+        matched_n = count_blocked_for_length(length, charset, already)
+        remaining = max(0, total_possible - matched_n)
+        if remaining <= 0:
             console.print(f"[{C_WARN}]no unchecked candidates remaining[/{C_WARN}]")
             return True
-        meta = BatchMeta(f"{length}-character", charset_label, pkey, len(candidates), proxy_mode, False)
+        if args.check_all:
+            if total_possible <= 150000:
+                cands, _, _ = generate_candidates(length, charset, remaining, already)
+                candidates = cands
+                total_expected = len(cands)
+            else:
+                candidates = iter_length_candidates(length, charset, already)
+                total_expected = remaining
+        else:
+            count = max(1, min(int(args.count or 25), remaining))
+            cands, _, _ = generate_candidates(length, charset, count, already)
+            candidates = cands
+            total_expected = len(cands)
+        if total_expected <= 0:
+            console.print(f"[{C_WARN}]no unchecked candidates remaining[/{C_WARN}]")
+            return True
+        meta = BatchMeta(f"{length}-character", charset_label, pkey, total_expected, proxy_mode, False)
 
     elif args.wordlist:
         path = Path(args.wordlist).expanduser()
@@ -182,13 +229,17 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
             return True
         valid_pool, _, pkey = load_wordlist_file(path)
         already = load_checked_history(pkey, include_taken=not args.force)
-        remaining = [u for u in valid_pool if u not in already]
-        if not remaining:
+        remaining_list = [u for u in valid_pool if u not in already]
+        if not remaining_list:
             console.print(f"[{C_WARN}]no unchecked names left in {path.name}[/{C_WARN}]")
             return True
-        count = max(1, min(int(args.count or len(remaining)), len(remaining)))
-        candidates = remaining[:count]
-        meta = BatchMeta(f"Wordlist ({path.name})", "File", pkey, len(candidates), proxy_mode, False)
+        if args.check_all or not args.count:
+            cands = remaining_list
+        else:
+            cands = remaining_list[: max(1, min(int(args.count), len(remaining_list)))]
+        candidates = cands
+        total_expected = len(cands)
+        meta = BatchMeta(f"Wordlist ({path.name})", "File", pkey, total_expected, proxy_mode, False)
     else:
         return False
 
@@ -201,6 +252,7 @@ def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
         burst_override=args.burst,
         max_mb_override=args.max_mb,
         force_direct=args.direct,
+        total_expected=total_expected,
     )
     return True
 

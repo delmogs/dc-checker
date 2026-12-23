@@ -4,7 +4,7 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from rich import box
 from rich.console import Console, Group
@@ -71,7 +71,10 @@ from core.generators import (
     count_pattern_combinations,
     filter_specific_usernames,
     generate_candidates,
+    estimate_bandwidth,
     generate_pattern_candidates,
+    iter_length_candidates,
+    iter_pattern_candidates,
     load_checked_history,
     load_wordlist_file,
     max_valid_combinations,
@@ -168,15 +171,17 @@ def render_header(cfg: Dict[str, Any]) -> None:
 
 
 def execute_batch_tui(
-    candidates: List[str],
+    candidates: Iterable[str],
     meta: BatchMeta,
     cfg: Dict[str, Any],
     workers_override: Optional[int] = None,
     burst_override: Optional[int] = None,
     max_mb_override: Optional[float] = None,
     force_direct: bool = False,
+    total_expected: Optional[int] = None,
 ) -> None:
     console.print("")
+    total_n = total_expected if total_expected is not None else (len(candidates) if isinstance(candidates, (list, tuple, set)) else meta.requested_count)
     progress = Progress(
         SpinnerColumn(style=C_ACCENT),
         BarColumn(bar_width=32, complete_style=C_OK, finished_style=C_OK, pulse_style=C_ACCENT),
@@ -187,7 +192,7 @@ def execute_batch_tui(
         TimeRemainingColumn(),
         console=console,
     )
-    task_id = progress.add_task("scan", total=len(candidates))
+    task_id = progress.add_task("scan", total=total_n)
     snap_box: List[Dict[str, Any]] = [
         {
             "engine": "chrome-h2" if HAS_CURL_CFFI else "httpx",
@@ -279,6 +284,7 @@ def execute_batch_tui(
                 force_direct=force_direct,
                 on_update=on_update,
                 install_sigint=True,
+                total_expected=total_n,
             )
             live.refresh()
             return res, writer
@@ -423,7 +429,13 @@ def prompt_charset(length: int) -> Tuple[str, str, str]:
         console.print(f"[{C_ERR}]{err}[/{C_ERR}]")
 
 
-def prompt_count(remaining: int, total_possible: int, already_n: int, proxy_mode: str) -> int:
+def prompt_count(
+    remaining: int,
+    total_possible: int,
+    already_n: int,
+    proxy_mode: str,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> int:
     console.print(
         f"  [{C_MUTED}]pool[/{C_MUTED}] {total_possible:,}  •  "
         f"[{C_MUTED}]checked[/{C_MUTED}] {already_n:,}  •  "
@@ -432,9 +444,23 @@ def prompt_count(remaining: int, total_possible: int, already_n: int, proxy_mode
     if proxy_mode == "none":
         console.print(f"  [{C_WARN}]direct mode: keep batches small (1-15) to avoid IP rate limits[/{C_WARN}]")
     while True:
-        raw = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] count (1-{remaining:,}): ").strip()
+        raw = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] count (1-{remaining:,}, or all): ").strip().lower()
+        if raw == "all":
+            if remaining > 5000:
+                burst = int(cfg.get("burst_per_ip", 1)) if cfg else 1
+                price = float(cfg.get("price_per_gb", 1.0)) if cfg else 1.0
+                cap = float(cfg.get("max_mb_per_batch", 0.0)) if cfg else 0.0
+                mb, cost = estimate_bandwidth(remaining, burst, price)
+                cap_note = f"MB cap ({cap:.0f} MB) will auto-stop & save progress." if cap > 0 else "WARNING: MB cap is unlimited."
+                console.print(
+                    f"  [{C_WARN}]exhaustive all: {remaining:,} combos (~{mb:,.1f} MB • ~${cost:,.2f}). {cap_note}[/{C_WARN}]"
+                )
+                ans = console.input(f"  [{C_WARN}]proceed? (y/N): [/{C_WARN}]").strip().lower()
+                if ans != "y":
+                    continue
+            return remaining
         if not raw.isdigit():
-            console.print(f"[{C_ERR}]enter a positive number[/{C_ERR}]")
+            console.print(f"[{C_ERR}]enter a positive number or all[/{C_ERR}]")
             continue
         val = int(raw)
         if val <= 0:
@@ -1126,12 +1152,18 @@ def run_tui(cfg: Dict[str, Any]) -> str:
                 console.print(f"[{C_WARN}]all {total_possible:,} combinations for {mask} already checked[/{C_WARN}]")
                 pause()
                 continue
-            count = prompt_count(remaining, total_possible, matched_n, proxy_mode)
-            candidates, _, _ = generate_pattern_candidates(slots, count, already)
-            if not candidates:
-                pause()
-                continue
-            meta = BatchMeta(f"Pattern ({mask})", f"Mask {mask}", profile_key, len(candidates), proxy_mode, False)
+            count = prompt_count(remaining, total_possible, matched_n, proxy_mode, cfg)
+            if count >= remaining and total_possible > 150000:
+                candidates = iter_pattern_candidates(slots, already)
+                total_exp = remaining
+            else:
+                c_list, _, _ = generate_pattern_candidates(slots, count, already)
+                if not c_list:
+                    pause()
+                    continue
+                candidates = c_list
+                total_exp = len(c_list)
+            meta = BatchMeta(f"Pattern ({mask})", f"Mask {mask}", profile_key, total_exp, proxy_mode, False)
         elif choice == "7":
             picked_w = prompt_wordlist(proxy_mode)
             if not picked_w:
@@ -1161,15 +1193,21 @@ def run_tui(cfg: Dict[str, Any]) -> str:
                 console.print(f"[{C_WARN}]all {total_possible:,} combinations already checked[/{C_WARN}]")
                 pause()
                 continue
-            count = prompt_count(remaining, total_possible, matched_n, proxy_mode)
-            candidates, _, _ = generate_candidates(length, charset, count, already)
-            if not candidates:
-                pause()
-                continue
-            meta = BatchMeta(f"{length}-character", charset_label, profile_key, len(candidates), proxy_mode, False)
+            count = prompt_count(remaining, total_possible, matched_n, proxy_mode, cfg)
+            if count >= remaining and total_possible > 150000:
+                candidates = iter_length_candidates(length, charset, already)
+                total_exp = remaining
+            else:
+                c_list, _, _ = generate_candidates(length, charset, count, already)
+                if not c_list:
+                    pause()
+                    continue
+                candidates = c_list
+                total_exp = len(c_list)
+            meta = BatchMeta(f"{length}-character", charset_label, profile_key, total_exp, proxy_mode, False)
         else:
             continue
 
         assert meta is not None
-        execute_batch_tui(candidates, meta, cfg)
+        execute_batch_tui(candidates, meta, cfg, total_expected=meta.requested_count)
         pause()

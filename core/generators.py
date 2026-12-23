@@ -3,7 +3,7 @@
 import random
 import re
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterator, List, Optional, Set, Tuple
 
 from core.config import HISTORY_DIR, invalidate_stats_cache
 
@@ -432,3 +432,71 @@ def append_checked_history(profile_key: str, usernames: List[str]) -> None:
 def clear_checked_history() -> int:
     from core.cache import clear_all_cache
     return clear_all_cache()
+
+
+def iter_pattern_candidates(
+    slots: List[str],
+    already_checked: Set[str],
+    limit: Optional[int] = None,
+    shuffle_slots: bool = True,
+) -> Iterator[str]:
+    '''Zero-RAM exhaustive generator over all valid combinations for pattern slots.'''
+    if not slots:
+        return
+    pools: List[List[str]] = []
+    for raw_pool in slots:
+        uniq = list(dict.fromkeys(raw_pool.lower()))
+        if shuffle_slots:
+            random.shuffle(uniq)
+        pools.append(uniq)
+
+    n = len(pools)
+    yielded = 0
+
+    def _walk(idx: int, buf: List[str]) -> Iterator[str]:
+        nonlocal yielded
+        if limit is not None and yielded >= limit:
+            return
+        if idx == n:
+            cand = "".join(buf)
+            if cand in RESERVED_EXACT or "discord" in cand or cand in already_checked:
+                return
+            yielded += 1
+            yield cand
+            return
+        prev_dot = bool(idx > 0 and buf[-1] == ".")
+        for ch in pools[idx]:
+            if prev_dot and ch == ".":
+                continue
+            buf.append(ch)
+            yield from _walk(idx + 1, buf)
+            buf.pop()
+            if limit is not None and yielded >= limit:
+                return
+
+    yield from _walk(0, [])
+
+
+def iter_length_candidates(
+    length: int,
+    charset: str,
+    already_checked: Set[str],
+    limit: Optional[int] = None,
+    shuffle_slots: bool = True,
+) -> Iterator[str]:
+    '''Zero-RAM exhaustive generator over all valid combinations for length + charset.'''
+    if length < 2 or length > 32 or not charset:
+        return
+    slots = [charset for _ in range(length)]
+    yield from iter_pattern_candidates(slots, already_checked, limit=limit, shuffle_slots=shuffle_slots)
+
+
+def estimate_bandwidth(count: int, burst_per_ip: int = 1, price_per_gb: float = 1.0) -> Tuple[float, float]:
+    '''Estimate (mb_used, cost_usd) for a batch size.'''
+    if count <= 0:
+        return 0.0, 0.0
+    b = max(1, int(burst_per_ip))
+    bytes_per_check = (5600.0 / b) + 1200.0
+    mb = (count * bytes_per_check) / (1024.0 * 1024.0)
+    cost = (mb / 1024.0) * max(0.0, float(price_per_gb))
+    return mb, cost

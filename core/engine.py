@@ -9,7 +9,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 
 import httpx
 
@@ -647,7 +647,7 @@ async def verify_hit_fresh(
 
 
 async def run_batch(
-    candidates: List[str],
+    candidates: Iterable[str],
     meta: BatchMeta,
     cfg: dict,
     workers_override: Optional[int] = None,
@@ -657,6 +657,7 @@ async def run_batch(
     on_update: Optional[Callable[[Dict[str, Any]], None]] = None,
     external_stop: Optional[asyncio.Event] = None,
     install_sigint: bool = True,
+    total_expected: Optional[int] = None,
 ) -> Tuple[BatchResult, StreamingResultsWriter]:
     proxy_mode = "none" if force_direct else cfg.get("proxy_mode", "none")
     gateway_url = cfg.get("gateway_url", "").strip()
@@ -707,11 +708,27 @@ async def run_batch(
 
     start_time = time.monotonic()
     last_emit = 0.0
-    total_n = len(candidates)
+    if total_expected is not None:
+        total_n = max(0, int(total_expected))
+        cand_iter = iter(candidates)
+    elif isinstance(candidates, (list, tuple, set)):
+        total_n = len(candidates)
+        cand_iter = iter(candidates)
+    else:
+        mat = list(candidates)
+        total_n = len(mat)
+        cand_iter = iter(mat)
+    iter_exhausted = False
 
-    queue: asyncio.Queue[str] = asyncio.Queue()
-    for u in candidates:
-        queue.put_nowait(u)
+    def pull_next_candidate() -> Optional[str]:
+        nonlocal iter_exhausted
+        if iter_exhausted or stop_event.is_set():
+            return None
+        try:
+            return next(cand_iter)
+        except StopIteration:
+            iter_exhausted = True
+            return None
 
     if workers_override is not None and proxy_mode != "none":
         workers = max(1, min(workers_override, total_n))
@@ -829,9 +846,8 @@ async def run_batch(
                         stop_event.set()
                     return
 
-                try:
-                    username = queue.get_nowait()
-                except asyncio.QueueEmpty:
+                username = pull_next_candidate()
+                if username is None:
                     return
 
                 try:
@@ -961,7 +977,7 @@ async def run_batch(
                                     errors.append((username, "Bad200"))
                                     consecutive_failures += 1
 
-                            if proxy_mode == "none" and not stop_event.is_set() and not queue.empty():
+                            if proxy_mode == "none" and not stop_event.is_set() and not iter_exhausted and (done_count + 1) < total_n:
                                 await asyncio.sleep(direct_delay)
                             break
 
@@ -995,7 +1011,7 @@ async def run_batch(
                                 writer.maybe_flush()
                                 recent_events.append(f"skip  {username} ({reason})")
                                 consecutive_failures = 0
-                            if proxy_mode == "none" and not stop_event.is_set() and not queue.empty():
+                            if proxy_mode == "none" and not stop_event.is_set() and not iter_exhausted and (done_count + 1) < total_n:
                                 await asyncio.sleep(direct_delay)
                             break
 
@@ -1058,7 +1074,6 @@ async def run_batch(
                         break
                 finally:
                     done_count += 1
-                    queue.task_done()
                     emit()
         finally:
             await rotate_gw()

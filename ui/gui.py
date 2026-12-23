@@ -13,7 +13,7 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import quote, unquote, urlparse
 
 from core.cache import clear_all_cache, get_cache_counts, reset_taken
@@ -36,6 +36,7 @@ from core.config import (
 )
 from core.dictionaries import (
     ensure_full_english_dict,
+    estimate_dictionary_pool,
     get_category_meta,
     get_dictionary_candidates,
     get_dictionary_stats,
@@ -57,7 +58,14 @@ from core.generators import (
     PATTERN_PRESETS,
     VARIANT_MODES,
     clear_checked_history,
+    count_blocked_for_length,
+    count_blocked_for_pattern,
+    count_pattern_combinations,
+    estimate_bandwidth,
     filter_specific_usernames,
+    iter_length_candidates,
+    iter_pattern_candidates,
+    max_valid_combinations,
     generate_candidates,
     generate_pattern_candidates,
     load_checked_history,
@@ -123,14 +131,16 @@ class JobManager:
 
     def start_scan(
         self,
-        candidates: List[str],
+        candidates: Iterable[str],
         meta: BatchMeta,
         cfg: Dict[str, Any],
         workers_override: Optional[int] = None,
         burst_override: Optional[int] = None,
         max_mb_override: Optional[float] = None,
         force_direct: bool = False,
+        total_expected: Optional[int] = None,
     ) -> Tuple[bool, str]:
+        total_n = total_expected if total_expected is not None else (len(candidates) if isinstance(candidates, (list, tuple, set)) else meta.requested_count)
         with self._lock:
             if self._scan_thread is not None and self._scan_thread.is_alive():
                 return False, "A scan is already running. Stop it first."
@@ -159,6 +169,7 @@ class JobManager:
                         on_update=on_upd,
                         external_stop=stop_ev,
                         install_sigint=False,
+                        total_expected=total_n,
                     )
                     wh_msg = ""
                     if cfg.get("webhook_url"):
@@ -172,7 +183,7 @@ class JobManager:
                         "profile_key": meta.profile_key,
                         "proxy_mode": meta.proxy_mode,
                         "done": res.completed_count or len(res.checked_ok),
-                        "total": len(candidates),
+                        "total": total_n,
                         "checked": len(res.checked_ok),
                         "available": len(res.available),
                         "taken": len(res.taken),
@@ -649,7 +660,11 @@ th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: upp
           <div class="field"><label>Batch Count (0 = all unchecked)</label><input type="number" id="wCount" value="500" min="0" max="100000" /></div>
         </div>
 
-        <label class="chk"><input type="checkbox" id="skipBurned" checked /> Skip burned common words (exact dictionary)</label>
+        <div id="checkAllWrap">
+          <label class="chk" style="color:var(--accent);font-weight:500;"><input type="checkbox" id="checkAll" /> Check ALL possible combinations (exhaustive, auto-resumes via cache)</label>
+          <div id="allEstimate" class="muted" style="display:none;margin:2px 0 8px 22px;font-family:var(--mono);font-size:11.5px;"></div>
+        </div>
+        <label class="chk" id="skipBurnedWrap"><input type="checkbox" id="skipBurned" checked /> Skip burned common words (exact dictionary)</label>
         <label class="chk"><input type="checkbox" id="ignoreTaken" /> Re-check already-taken usernames (ignore taken cache)</label>
         <label class="chk"><input type="checkbox" id="forceDirect" /> Bypass proxy for this batch (direct IP)</label>
         <div class="btn-row">
@@ -861,7 +876,71 @@ document.querySelectorAll("#modeSeg button").forEach((btn) => {
     ["dictionary", "pattern", "length", "specific", "wordlist"].forEach((m) => {
       $(`mode-${m}`).style.display = m === activeMode ? "block" : "none";
     });
+    $("checkAllWrap").style.display = activeMode === "specific" ? "none" : "block";
+    $("skipBurnedWrap").style.display = activeMode === "dictionary" ? "flex" : "none";
+    if ($("checkAll").checked) updateEstimate();
   });
+});
+
+function buildScanPayload() {
+  const payload = {
+    mode: activeMode,
+    force_direct: $("forceDirect").checked,
+    ignore_taken: $("ignoreTaken").checked,
+    skip_burned: $("skipBurned").checked,
+    check_all: $("checkAll").checked && activeMode !== "specific",
+  };
+  if (activeMode === "dictionary") {
+    payload.category = selectedDict;
+    payload.min_len = parseInt($("dMin").value, 10) || 2;
+    payload.max_len = parseInt($("dMax").value, 10) || 32;
+    payload.variant = $("dVariant").value;
+    payload.count = parseInt($("dCount").value, 10) || 200;
+  } else if (activeMode === "pattern") {
+    payload.mask = $("pMask").value.trim();
+    payload.count = parseInt($("pCount").value, 10) || 200;
+  } else if (activeMode === "length") {
+    payload.length = parseInt($("lLen").value, 10) || 4;
+    payload.charset = $("lCharset").value.trim() || "123";
+    payload.count = parseInt($("lCount").value, 10) || 200;
+  } else if (activeMode === "specific") {
+    payload.names = $("sNames").value;
+  } else if (activeMode === "wordlist") {
+    payload.path = $("wPath").value.trim();
+    payload.count = parseInt($("wCount").value, 10) || 0;
+  }
+  return payload;
+}
+
+function syncCountInputs() {
+  const isAll = $("checkAll").checked;
+  ["dCount", "pCount", "lCount", "wCount"].forEach((id) => {
+    $(id).disabled = isAll;
+  });
+  $("allEstimate").style.display = isAll && activeMode !== "specific" ? "block" : "none";
+  if (isAll && activeMode !== "specific") updateEstimate();
+}
+
+async function updateEstimate() {
+  if (!$("checkAll").checked || activeMode === "specific") return;
+  const box = $("allEstimate");
+  box.style.display = "block";
+  box.style.color = "var(--muted)";
+  box.textContent = "Calculating remaining combinations...";
+  try {
+    const r = await api("/api/estimate", { method: "POST", body: JSON.stringify(buildScanPayload()) });
+    const capNote = r.max_mb > 0 && r.est_mb > r.max_mb ? ` • MB cap (${r.max_mb}MB) will auto-stop safely` : "";
+    box.style.color = r.remaining > 0 ? "var(--ok)" : "var(--warn)";
+    box.textContent = `All remaining: ${r.remaining.toLocaleString()} / ${r.total.toLocaleString()} (~${r.est_mb.toLocaleString()} MB • ~$${r.est_cost.toFixed(3)})${capNote}`;
+  } catch (e) {
+    box.style.color = "var(--err)";
+    box.textContent = e.message;
+  }
+}
+
+$("checkAll").onchange = syncCountInputs;
+["dMin", "dMax", "dVariant", "pMask", "pPreset", "lLen", "lCharset", "wPath", "skipBurned", "ignoreTaken"].forEach((id) => {
+  $(id).addEventListener("change", () => { if ($("checkAll").checked) updateEstimate(); });
 });
 
 document.querySelectorAll("#tierFilter button").forEach((btn) => {
@@ -964,6 +1043,7 @@ async function bootstrap() {
       selectedDict = cat.id;
       document.querySelectorAll(".dict-card").forEach((c) => c.classList.remove("active"));
       card.classList.add("active");
+      if ($("checkAll").checked) updateEstimate();
     };
     grid.appendChild(card);
   });
@@ -1011,26 +1091,7 @@ async function bootstrap() {
 
 $("startScanBtn").onclick = async () => {
   try {
-    const payload = { mode: activeMode, force_direct: $("forceDirect").checked, ignore_taken: $("ignoreTaken").checked, skip_burned: $("skipBurned").checked };
-    if (activeMode === "dictionary") {
-      payload.category = selectedDict;
-      payload.min_len = parseInt($("dMin").value, 10) || 2;
-      payload.max_len = parseInt($("dMax").value, 10) || 32;
-      payload.variant = $("dVariant").value;
-      payload.count = parseInt($("dCount").value, 10) || 200;
-    } else if (activeMode === "pattern") {
-      payload.mask = $("pMask").value.trim();
-      payload.count = parseInt($("pCount").value, 10) || 200;
-    } else if (activeMode === "length") {
-      payload.length = parseInt($("lLen").value, 10) || 4;
-      payload.charset = $("lCharset").value.trim() || "123";
-      payload.count = parseInt($("lCount").value, 10) || 200;
-    } else if (activeMode === "specific") {
-      payload.names = $("sNames").value;
-    } else if (activeMode === "wordlist") {
-      payload.path = $("wPath").value.trim();
-      payload.count = parseInt($("wCount").value, 10) || 0;
-    }
+    const payload = buildScanPayload();
     $("liveHits").innerHTML = `<span class="muted">Starting scan...</span>`;
     $("liveEvents").textContent = "Initializing workers...";
     const r = await api("/api/scan/start", { method: "POST", body: JSON.stringify(payload) });
@@ -1375,15 +1436,88 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                     threading.Thread(target=srv.shutdown, daemon=True).start()
                 return
 
+            if path == "/api/estimate":
+                cfg = load_config()
+                mode = str(body.get("mode", "")).strip().lower()
+                ignore_taken = bool(body.get("ignore_taken", False))
+                skip_burned = bool(body.get("skip_burned", True))
+                burst = int(cfg.get("burst_per_ip", 1))
+                price = float(cfg.get("price_per_gb", 1.0))
+                max_mb = float(cfg.get("max_mb_per_batch", 0.0))
+
+                if mode == "dictionary":
+                    cat_id = str(body.get("category", "goth")).strip().lower()
+                    min_len = int(body.get("min_len", 2))
+                    max_len = int(body.get("max_len", 32))
+                    variant = str(body.get("variant", "exact"))
+                    tot, rem, err = estimate_dictionary_pool(
+                        cat_id, min_len=min_len, max_len=max_len, variant_mode=variant, ignore_taken=ignore_taken, skip_burned=skip_burned
+                    )
+                    if err:
+                        self._send_json({"error": err}, HTTPStatus.BAD_REQUEST)
+                        return
+                elif mode == "pattern":
+                    mask = str(body.get("mask", "")).strip()
+                    ok, slots, err = parse_pattern(mask)
+                    if not ok:
+                        self._send_json({"error": err}, HTTPStatus.BAD_REQUEST)
+                        return
+                    tot = count_pattern_combinations(slots)
+                    blocked = load_checked_history("", include_taken=not ignore_taken)
+                    rem = max(0, tot - count_blocked_for_pattern(slots, blocked))
+                elif mode == "length":
+                    length = int(body.get("length", 4))
+                    if not (2 <= length <= 32):
+                        self._send_json({"error": "Length must be 2-32."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    parsed_cs, err = parse_charset_selection(str(body.get("charset", "123")))
+                    if parsed_cs is None:
+                        self._send_json({"error": err}, HTTPStatus.BAD_REQUEST)
+                        return
+                    charset, _, _ = parsed_cs
+                    tot = max_valid_combinations(length, charset)
+                    blocked = load_checked_history("", include_taken=not ignore_taken)
+                    rem = max(0, tot - count_blocked_for_length(length, charset, blocked))
+                elif mode == "wordlist":
+                    raw_path = str(body.get("path", "")).strip()
+                    if not raw_path:
+                        self._send_json({"error": "Enter a wordlist file path."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    wpath = Path(raw_path).expanduser()
+                    if not wpath.is_absolute():
+                        wpath = (WORDLISTS_DIR.parent / raw_path).resolve()
+                    if not wpath.is_file():
+                        self._send_json({"error": f"Wordlist not found: {raw_path}"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    valid_pool, _, _ = load_wordlist_file(wpath)
+                    blocked = load_checked_history("", include_taken=not ignore_taken)
+                    tot = len(valid_pool)
+                    rem = sum(1 for u in valid_pool if u not in blocked)
+                else:
+                    self._send_json({"error": "Unsupported mode for estimate."}, HTTPStatus.BAD_REQUEST)
+                    return
+
+                est_mb, est_cost = estimate_bandwidth(rem, burst, price)
+                self._send_json({
+                    "total": tot,
+                    "remaining": rem,
+                    "est_mb": round(est_mb, 2),
+                    "est_cost": round(est_cost, 4),
+                    "max_mb": max_mb,
+                })
+                return
+
             if path == "/api/scan/start":
                 cfg = load_config()
                 mode = str(body.get("mode", "")).strip().lower()
                 force_direct = bool(body.get("force_direct", False))
                 ignore_taken = bool(body.get("ignore_taken", False))
                 skip_burned = bool(body.get("skip_burned", True))
+                check_all = bool(body.get("check_all", False))
                 pm = "none" if force_direct else cfg.get("proxy_mode", "none")
 
-                candidates: List[str] = []
+                candidates: Iterable[str] = []
+                total_expected = 0
                 skipped_taken_n = 0
                 meta: Optional[BatchMeta] = None
 
@@ -1392,8 +1526,8 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                     min_len = int(body.get("min_len", 2))
                     max_len = int(body.get("max_len", 32))
                     variant = str(body.get("variant", "exact"))
-                    count = max(1, int(body.get("count", 200)))
-                    candidates, _, rem, pkey, err = get_dictionary_candidates(
+                    count = 0 if check_all else max(1, int(body.get("count", 200)))
+                    cands, _, rem, pkey, err = get_dictionary_candidates(
                         cat_id,
                         count,
                         min_len=min_len,
@@ -1402,17 +1536,20 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                         shuffle=True,
                         ignore_taken=ignore_taken,
                         skip_burned=skip_burned,
+                        check_all=check_all,
                     )
                     if err:
                         self._send_json({"error": err}, HTTPStatus.BAD_REQUEST)
                         return
-                    if not candidates or rem <= 0:
+                    if not cands or rem <= 0:
                         self._send_json({"error": "0 unchecked words left here. Try Clean mix, uncheck Skip burned, or Reset Takens in Settings."}, HTTPStatus.BAD_REQUEST)
                         return
+                    candidates = cands
+                    total_expected = len(cands)
                     cat_meta = get_category_meta(cat_id)
                     cat_name = cat_meta["name"] if cat_meta else cat_id
                     var_lbl = VARIANT_MODES.get(variant, ("Exact", ""))[0]
-                    meta = BatchMeta(f"Dictionary ({cat_name})", f"{var_lbl} • {min_len}-{max_len}ch", pkey, len(candidates), pm, False)
+                    meta = BatchMeta(f"Dictionary ({cat_name})", f"{var_lbl} • {min_len}-{max_len}ch", pkey, total_expected, pm, False)
 
                 elif mode == "pattern":
                     mask = str(body.get("mask", "")).strip()
@@ -1423,12 +1560,28 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                     safe_mask = re.sub(r"[^A-Za-z0-9_.-]+", "", mask)
                     pkey = f"pattern_{safe_mask}"
                     already = load_checked_history(pkey, include_taken=not ignore_taken)
-                    count = max(1, int(body.get("count", 200)))
-                    candidates, _, _ = generate_pattern_candidates(slots, count, already)
-                    if not candidates:
+                    tot_possible = count_pattern_combinations(slots)
+                    remaining = max(0, tot_possible - count_blocked_for_pattern(slots, already))
+                    if remaining <= 0:
                         self._send_json({"error": "0 unchecked candidates left (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
                         return
-                    meta = BatchMeta(f"Pattern ({mask})", f"Mask {mask}", pkey, len(candidates), pm, False)
+                    if check_all:
+                        if tot_possible <= 150000:
+                            cands, _, _ = generate_pattern_candidates(slots, remaining, already)
+                            candidates = cands
+                            total_expected = len(cands)
+                        else:
+                            candidates = iter_pattern_candidates(slots, already)
+                            total_expected = remaining
+                    else:
+                        count = max(1, min(int(body.get("count", 200)), remaining))
+                        cands, _, _ = generate_pattern_candidates(slots, count, already)
+                        candidates = cands
+                        total_expected = len(cands)
+                    if total_expected <= 0:
+                        self._send_json({"error": "0 unchecked candidates left (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    meta = BatchMeta(f"Pattern ({mask})", f"Mask {mask}", pkey, total_expected, pm, False)
 
                 elif mode == "length":
                     length = int(body.get("length", 4))
@@ -1442,25 +1595,43 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                     charset, charset_label, charset_slug = parsed_cs
                     pkey = f"{length}char_{charset_slug}"
                     already = load_checked_history(pkey, include_taken=not ignore_taken)
-                    count = max(1, int(body.get("count", 200)))
-                    candidates, _, _ = generate_candidates(length, charset, count, already)
-                    if not candidates:
+                    tot_possible = max_valid_combinations(length, charset)
+                    remaining = max(0, tot_possible - count_blocked_for_length(length, charset, already))
+                    if remaining <= 0:
                         self._send_json({"error": "0 unchecked candidates left (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
                         return
-                    meta = BatchMeta(f"{length}-character", charset_label, pkey, len(candidates), pm, False)
+                    if check_all:
+                        if tot_possible <= 150000:
+                            cands, _, _ = generate_candidates(length, charset, remaining, already)
+                            candidates = cands
+                            total_expected = len(cands)
+                        else:
+                            candidates = iter_length_candidates(length, charset, already)
+                            total_expected = remaining
+                    else:
+                        count = max(1, min(int(body.get("count", 200)), remaining))
+                        cands, _, _ = generate_candidates(length, charset, count, already)
+                        candidates = cands
+                        total_expected = len(cands)
+                    if total_expected <= 0:
+                        self._send_json({"error": "0 unchecked candidates left (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    meta = BatchMeta(f"{length}-character", charset_label, pkey, total_expected, pm, False)
 
                 elif mode == "specific":
                     raw_names = str(body.get("names", ""))
                     raw_parts = [p.strip() for p in re.split(r"[\n,]+", raw_names) if p.strip()]
-                    candidates, skipped_taken, _ = filter_specific_usernames(raw_parts, force_recheck=ignore_taken)
+                    cands, skipped_taken, _ = filter_specific_usernames(raw_parts, force_recheck=ignore_taken)
                     skipped_taken_n = len(skipped_taken)
-                    if not candidates:
+                    if not cands:
                         if skipped_taken_n > 0:
                             self._send_json({"error": f"All {skipped_taken_n} username(s) are already in your Taken cache. Check Re-check already-taken to force."}, HTTPStatus.BAD_REQUEST)
                         else:
                             self._send_json({"error": "Enter at least one valid username."}, HTTPStatus.BAD_REQUEST)
                         return
-                    meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", len(candidates), pm, True)
+                    candidates = cands
+                    total_expected = len(cands)
+                    meta = BatchMeta("Specific username(s)", "User-provided", "specific_usernames", total_expected, pm, True)
 
                 elif mode == "wordlist":
                     raw_path = str(body.get("path", "")).strip()
@@ -1472,23 +1643,25 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                         return
                     valid_pool, _, pkey = load_wordlist_file(wpath)
                     already = load_checked_history(pkey, include_taken=not ignore_taken)
-                    remaining = [u for u in valid_pool if u not in already]
-                    if not remaining:
+                    remaining_list = [u for u in valid_pool if u not in already]
+                    if not remaining_list:
                         self._send_json({"error": "0 unchecked usernames left in wordlist (reset takens or enable Re-check)."}, HTTPStatus.BAD_REQUEST)
                         return
                     req_cnt = int(body.get("count", 0))
-                    candidates = remaining if req_cnt <= 0 else remaining[:req_cnt]
-                    meta = BatchMeta(f"Wordlist ({wpath.name})", "File", pkey, len(candidates), pm, False)
+                    cands = remaining_list if (check_all or req_cnt <= 0) else remaining_list[:req_cnt]
+                    candidates = cands
+                    total_expected = len(cands)
+                    meta = BatchMeta(f"Wordlist ({wpath.name})", "File", pkey, total_expected, pm, False)
                 else:
                     self._send_json({"error": f"Unknown mode: {mode}"}, HTTPStatus.BAD_REQUEST)
                     return
 
                 assert meta is not None
-                ok, msg = jobs.start_scan(candidates, meta, cfg, force_direct=force_direct)
+                ok, msg = jobs.start_scan(candidates, meta, cfg, force_direct=force_direct, total_expected=total_expected)
                 if not ok:
                     self._send_json({"error": msg}, HTTPStatus.CONFLICT)
                     return
-                self._send_json({"ok": True, "count": len(candidates), "skipped_taken": skipped_taken_n})
+                self._send_json({"ok": True, "count": total_expected, "skipped_taken": skipped_taken_n})
                 return
 
             if path == "/api/watch/start":

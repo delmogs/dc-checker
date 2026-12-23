@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.7.0-beta
+- Added **Check ALL possible combinations** mode across every category: Dictionary, Pattern, Length, and Wordlist (GUI checkbox, TUI `all` count input, and CLI `--all` flag).
+- Upgraded `core/engine.py` to stream lazily from `Iterable[str]` with zero-RAM shuffled-slot exhaustive generators (`iter_pattern_candidates` / `iter_length_candidates`) so multi-million pools start instantly without memory spikes.
+- Added live `/api/estimate` pool size, MB, and cost estimator with Budget Guard auto-stop warnings before launching exhaustive scans.
+
 ## v0.6.0-beta
 - Added Global SQLite WAL Taken Cache (`history/cache.db`) with automatic migration from legacy `.checked` files.
 - Confirmed taken and invalid usernames are now blocked globally across all modes (Dictionary, Pattern, Length, Wordlist, Specific) so you never pay to re-check a taken handle twice.
