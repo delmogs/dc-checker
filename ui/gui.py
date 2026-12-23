@@ -24,6 +24,7 @@ from core.config import (
     copy_to_clipboard,
     export_hits_csv,
     export_hits_json,
+    get_all_saved_hits,
     get_cached_stats,
     is_valid_webhook_url,
     load_config,
@@ -51,6 +52,7 @@ from core.engine import (
     run_coro,
     run_watchlist_monitor,
     send_webhook_report,
+    send_plain_hits_webhook,
     send_webhook_test,
     validate_all_proxies,
 )
@@ -773,12 +775,18 @@ th { color: var(--muted); font-weight: 500; font-size: 11px; text-transform: upp
           <input type="password" id="cfgGateway" placeholder="http://user:pass@gw.dataimpulse.com:823" />
         </div>
         <div class="field">
-          <label>Discord Webhook URL (leave blank to keep current: <span id="whMasked">not set</span>)</label>
+          <label>Summary Webhook URL (batch reports • leave blank to keep: <span id="whMasked">not set</span>)</label>
           <input type="password" id="cfgWebhook" placeholder="https://discord.com/api/webhooks/..." />
+        </div>
+        <div class="field">
+          <label style="color:var(--ok);">Hits-Only Live Webhook (raw available usernames only • auto-sends all saved on save • current: <span id="hitsWhMasked">not set</span>)</label>
+          <input type="password" id="cfgHitsWebhook" placeholder="https://discord.com/api/webhooks/..." />
         </div>
         <div class="btn-row">
           <button class="btn" id="testProxyBtn">Test Proxy (3 IPs)</button>
-          <button class="btn" id="testWebhookBtn">Test Webhook</button>
+          <button class="btn" id="testWebhookBtn">Test Summary Hook</button>
+          <button class="btn" id="syncHitsWhBtn">Send All Saved Hits</button>
+          <button class="btn danger" id="clearHitsWhBtn">Clear Hits Hook</button>
           <button class="btn" id="cacheDictBtn">Cache 370k Dict</button>
         </div>
         <div class="log-box" id="testOut" style="min-height:48px;">Test output will appear here.</div>
@@ -1076,6 +1084,7 @@ async function bootstrap() {
   $("cfgProxyMode").value = d.config.proxy_mode;
   $("gwMasked").textContent = d.config.gateway_masked;
   $("whMasked").textContent = d.config.webhook_masked;
+  $("hitsWhMasked").textContent = d.config.hits_webhook_masked || "not set";
   $("cfgWorkers").value = d.config.concurrency_gateway;
   $("cfgBurst").value = d.config.burst_per_ip;
   $("cfgTimeout").value = d.config.gateway_timeout;
@@ -1200,12 +1209,15 @@ $("jsonVaultBtn").onclick = async () => {
 
 $("saveCfgBtn").onclick = async () => {
   try {
-    await api("/api/settings", {
+    const hasNewHitsHook = Boolean($("cfgHitsWebhook").value.trim());
+    if (hasNewHitsHook) $("testOut").textContent = "Saving hits webhook & sending all saved available hits...";
+    const r = await api("/api/settings", {
       method: "POST",
       body: JSON.stringify({
         proxy_mode: $("cfgProxyMode").value,
         gateway_url: $("cfgGateway").value.trim(),
         webhook_url: $("cfgWebhook").value.trim(),
+        hits_webhook_url: $("cfgHitsWebhook").value.trim(),
         concurrency_gateway: parseInt($("cfgWorkers").value, 10) || 35,
         burst_per_ip: parseInt($("cfgBurst").value, 10) || 1,
         gateway_timeout: parseFloat($("cfgTimeout").value) || 8.0,
@@ -1218,8 +1230,11 @@ $("saveCfgBtn").onclick = async () => {
     });
     $("cfgGateway").value = "";
     $("cfgWebhook").value = "";
+    $("cfgHitsWebhook").value = "";
     await bootstrap();
-    toast("Settings saved");
+    const msg = r.message || "Settings saved";
+    if (hasNewHitsHook) $("testOut").textContent = msg;
+    toast(msg);
   } catch (e) {
     toast(e.message);
   }
@@ -1232,6 +1247,28 @@ $("testProxyBtn").onclick = async () => {
     $("testOut").textContent = `${r.status} • ${r.ms}ms • ${r.note}`;
   } catch (e) {
     $("testOut").textContent = e.message;
+  }
+};
+
+$("syncHitsWhBtn").onclick = async () => {
+  $("testOut").textContent = "Sending all saved available hits...";
+  try {
+    const r = await api("/api/hits-webhook/sync", { method: "POST" });
+    $("testOut").textContent = r.message;
+    toast(r.message);
+  } catch (e) {
+    $("testOut").textContent = e.message;
+    toast(e.message);
+  }
+};
+
+$("clearHitsWhBtn").onclick = async () => {
+  try {
+    await api("/api/hits-webhook/clear", { method: "POST" });
+    await bootstrap();
+    toast("Hits-only webhook cleared");
+  } catch (e) {
+    toast(e.message);
   }
 };
 
@@ -1364,6 +1401,7 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                             "proxy_mode": cfg.get("proxy_mode", "none"),
                             "gateway_masked": mask_url(cfg.get("gateway_url", "")),
                             "webhook_masked": mask_url(cfg.get("webhook_url", "")),
+                            "hits_webhook_masked": mask_url(cfg.get("hits_webhook_url", "")),
                             "concurrency_gateway": int(cfg.get("concurrency_gateway", 35)),
                             "burst_per_ip": int(cfg.get("burst_per_ip", 1)),
                             "gateway_timeout": float(cfg.get("gateway_timeout", 8.0)),
@@ -1701,9 +1739,17 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                 wh = str(body.get("webhook_url", "")).strip()
                 if wh:
                     if not is_valid_webhook_url(wh):
-                        self._send_json({"error": "Invalid Discord webhook URL."}, HTTPStatus.BAD_REQUEST)
+                        self._send_json({"error": "Invalid Discord summary webhook URL."}, HTTPStatus.BAD_REQUEST)
                         return
                     cfg["webhook_url"] = wh
+                hwh = str(body.get("hits_webhook_url", "")).strip()
+                if hwh:
+                    if not is_valid_webhook_url(hwh):
+                        self._send_json({"error": "Invalid Hits-Only Discord webhook URL."}, HTTPStatus.BAD_REQUEST)
+                        return
+                    cfg["hits_webhook_url"] = hwh
+                    if cfg.get("webhook_url", "").strip() == hwh:
+                        cfg["webhook_url"] = ""
                 cfg["concurrency_gateway"] = max(1, min(int(body.get("concurrency_gateway", 35)), 100))
                 cfg["burst_per_ip"] = max(1, min(int(body.get("burst_per_ip", 1)), 15))
                 cfg["gateway_timeout"] = max(4.0, min(float(body.get("gateway_timeout", 8.0)), 30.0))
@@ -1715,7 +1761,15 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                 if pref in ("ask", "tui", "gui"):
                     cfg["ui_preference"] = pref
                 save_config(cfg)
-                self._send_json({"ok": True})
+                msg = "Settings saved"
+                if hwh:
+                    hits = sort_by_rarity(get_all_saved_hits())
+                    if hits:
+                        ok_s, s_msg, sent_n = run_coro(send_plain_hits_webhook(hwh, hits))
+                        msg = f"Saved • Sent {sent_n:,}/{len(hits):,} saved hits" if ok_s else f"Saved • Backfill error: {s_msg}"
+                    else:
+                        msg = "Hits-only webhook saved (0 saved hits to send)"
+                self._send_json({"ok": True, "message": msg})
                 return
 
             if path == "/api/test/proxy":
@@ -1727,6 +1781,30 @@ def _make_handler(bus: EventBus, jobs: JobManager, server_ref: List[Optional[Thr
                     p_opt = load_proxy_list()[0] if (mode == "list" and load_proxy_list()) else None
                     st, ms, note = run_coro(probe_single_proxy(p_opt))
                 self._send_json({"status": st, "ms": ms, "note": note})
+                return
+
+            if path == "/api/hits-webhook/sync":
+                cfg = load_config()
+                hwh = cfg.get("hits_webhook_url", "").strip()
+                if not hwh:
+                    self._send_json({"error": "No Hits-Only webhook configured."}, HTTPStatus.BAD_REQUEST)
+                    return
+                hits = sort_by_rarity(get_all_saved_hits())
+                if not hits:
+                    self._send_json({"ok": True, "message": "No saved available hits to send.", "sent": 0})
+                    return
+                ok_s, s_msg, sent_n = run_coro(send_plain_hits_webhook(hwh, hits))
+                if not ok_s:
+                    self._send_json({"error": f"Sent {sent_n}/{len(hits)} before error: {s_msg}"}, HTTPStatus.BAD_GATEWAY)
+                    return
+                self._send_json({"ok": True, "message": f"Sent all {sent_n:,} saved available hits", "sent": sent_n})
+                return
+
+            if path == "/api/hits-webhook/clear":
+                cfg = load_config()
+                cfg["hits_webhook_url"] = ""
+                save_config(cfg)
+                self._send_json({"ok": True})
                 return
 
             if path == "/api/test/webhook":

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
-VERSION = "0.7.0-beta"
+VERSION = "0.8.0-beta"
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -38,6 +38,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "direct_delay": 1.8,
     "double_verify": True,
     "instant_hit_webhook": False,
+    "hits_webhook_url": "",
     "price_per_gb": 1.0,
     "max_mb_per_batch": 25.0,
     "ui_preference": "ask",  # ask | tui | gui
@@ -233,3 +234,21 @@ def export_hits_json(path: Path, scored_rows: List[Tuple[str, str, int]]) -> Pat
     ]
     out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return out
+
+
+def get_all_saved_hits() -> List[str]:
+    from core.cache import get_invalid_set, get_taken_set
+    blocked = get_taken_set() | get_invalid_set()
+    seen = set()
+    hits: List[str] = []
+    if not RESULTS_DIR.is_dir():
+        return hits
+    for rf in sorted(RESULTS_DIR.glob("*.txt")):
+        if rf.name.startswith("_"):
+            continue
+        for u in read_hits_file(rf):
+            ul = u.lower()
+            if ul not in seen and ul not in blocked:
+                seen.add(ul)
+                hits.append(ul)
+    return hits

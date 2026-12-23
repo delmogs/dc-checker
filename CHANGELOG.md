@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.8.0-beta
+- Added dedicated **Hits-Only Live Webhook** (`hits_webhook_url`) that streams raw available usernames immediately as they verify (plain text only, zero embeds or stats) and auto-sends all existing saved hits when configured.
+- Fixed rarity tier scoring so clean 4-character alphanumeric handles (`[S]`) properly outrank synthetic 5-letter generated strings (`[A]`).
+- Calibrated TLS/tunnel bandwidth estimation to closely match real residential proxy billing.
+
 ## v0.7.0-beta
 - Added **Check ALL possible combinations** mode across every category: Dictionary, Pattern, Length, and Wordlist (GUI checkbox, TUI `all` count input, and CLI `--all` flag).
 - Upgraded `core/engine.py` to stream lazily from `Iterable[str]` with zero-RAM shuffled-slot exhaustive generators (`iter_pattern_candidates` / `iter_length_candidates`) so multi-million pools start instantly without memory spikes.

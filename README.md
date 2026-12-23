@@ -1,6 +1,6 @@
 # dc-checker
 
-> **Beta (`v0.7.0-beta`):** Active beta release. Expect bugs and breaking changes. Built with AI assistance and uses an undocumented unauthenticated Discord endpoint that Discord can throttle or change without notice.
+> **Beta (`v0.8.0-beta`):** Active beta release. Expect bugs and breaking changes. Built with AI assistance and uses an undocumented unauthenticated Discord endpoint that Discord can throttle or change without notice.
 
 High-throughput Discord username availability checker with both a **Rich Terminal UI** and a **zero-dependency Local Desktop GUI** (`127.0.0.1`). No Discord account token required - bring your own proxies and optional Discord webhook.
 

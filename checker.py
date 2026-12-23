@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-dc-checker v0.7.0-beta - High-throughput Discord username checker.
+dc-checker v0.8.0-beta - High-throughput Discord username checker.
 Dual interface: sleek Rich Terminal UI + zero-dependency localhost Desktop GUI.
-Engine: curl_cffi (Chrome TLS/HTTP2) + uvloop + Global SQLite Cache + Streaming Exhaustive Mode.
+Engine: curl_cffi (Chrome TLS/HTTP2) + uvloop + Global SQLite Cache + Live Hits-Only Webhook.
 """
 
 import argparse
@@ -12,9 +12,16 @@ from pathlib import Path
 from typing import Iterable, List, Optional
 
 from core.cache import get_cache_counts, reset_taken
-from core.config import VERSION, ensure_dirs, load_config
+from core.config import (
+    VERSION,
+    ensure_dirs,
+    get_all_saved_hits,
+    is_valid_webhook_url,
+    load_config,
+    save_config,
+)
 from core.dictionaries import get_category_meta, get_dictionary_candidates
-from core.engine import BatchMeta
+from core.engine import BatchMeta, run_coro, send_plain_hits_webhook
 from core.generators import (
     VARIANT_MODES,
     count_blocked_for_length,
@@ -30,6 +37,7 @@ from core.generators import (
     max_valid_combinations,
     parse_charset_selection,
     parse_pattern,
+    sort_by_rarity,
     validate_username,
 )
 from ui.gui import launch_gui
@@ -52,6 +60,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--gui", action="store_true", help="Launch Desktop GUI (localhost web app) directly")
     p.add_argument("--port", type=int, default=0, help="Localhost port for GUI (default: auto)")
     p.add_argument("--no-browser", action="store_true", help="Do not auto-open browser window in --gui mode")
+
+    p.add_argument("--set-hits-webhook", dest="set_hits_webhook", help="Set Hits-Only live webhook URL and immediately send all saved available hits")
+    p.add_argument("--sync-hits-webhook", dest="sync_hits_webhook", action="store_true", help="Send all saved available hits to the configured Hits-Only webhook")
 
     p.add_argument("--dict", dest="dict_cat", help="English dictionary category: niche, goth, com, cyber, myth, nature, romaji, all")
     p.add_argument("--min-len", type=int, default=2, help="Minimum word length for --dict")
@@ -79,6 +90,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def handle_cli_args(args: argparse.Namespace, cfg: dict) -> bool:
+    if args.set_hits_webhook is not None:
+        url = args.set_hits_webhook.strip()
+        if url and not is_valid_webhook_url(url):
+            console.print(f"[{C_ERR}]invalid Discord webhook URL[/{C_ERR}]")
+            return True
+        cfg["hits_webhook_url"] = url
+        cleared_summary = False
+        if url and cfg.get("webhook_url", "").strip() == url:
+            cfg["webhook_url"] = ""
+            cleared_summary = True
+        save_config(cfg)
+        if not url:
+            console.print(f"[{C_WARN}]hits-only webhook disabled[/{C_WARN}]")
+            return True
+        if cleared_summary:
+            console.print(f"[{C_WARN}]cleared duplicate summary webhook so this channel only receives raw hits[/{C_WARN}]")
+        hits = sort_by_rarity(get_all_saved_hits())
+        if not hits:
+            console.print(f"[{C_OK}]hits-only webhook saved (0 saved hits to backfill)[/{C_OK}]")
+            return True
+        console.print(f"[{C_OK}]hits-only webhook saved — sending {len(hits):,} existing available username(s)...[/{C_OK}]")
+        ok, msg, sent_n = run_coro(send_plain_hits_webhook(url, hits))
+        console.print(f"[{C_OK if ok else C_ERR}]sent {sent_n:,}/{len(hits):,} ({msg})[/{C_OK if ok else C_ERR}]")
+        return True
+
+    if args.sync_hits_webhook:
+        url = cfg.get("hits_webhook_url", "").strip()
+        if not url:
+            console.print(f"[{C_ERR}]no hits-only webhook configured — use --set-hits-webhook URL first[/{C_ERR}]")
+            return True
+        hits = sort_by_rarity(get_all_saved_hits())
+        if not hits:
+            console.print(f"[{C_WARN}]no saved available hits to send[/{C_WARN}]")
+            return True
+        ok, msg, sent_n = run_coro(send_plain_hits_webhook(url, hits))
+        console.print(f"[{C_OK if ok else C_ERR}]sent {sent_n:,}/{len(hits):,} ({msg})[/{C_OK if ok else C_ERR}]")
+        return True
+
     if args.reset_taken:
         removed = reset_taken(None)
         console.print(f"[{C_OK}]reset {removed:,} cached taken username(s)[/{C_OK}]")

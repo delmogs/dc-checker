@@ -32,6 +32,7 @@ from core.config import (
     copy_to_clipboard,
     export_hits_csv,
     export_hits_json,
+    get_all_saved_hits,
     get_cached_stats,
     is_valid_webhook_url,
     load_proxy_list,
@@ -58,6 +59,7 @@ from core.engine import (
     run_coro,
     run_watchlist_monitor,
     send_webhook_report,
+    send_plain_hits_webhook,
     send_webhook_test,
     validate_all_proxies,
 )
@@ -149,6 +151,10 @@ def render_header(cfg: Dict[str, Any]) -> None:
     grid.add_column()
     grid.add_row("engine", " + ".join(eng_bits))
     grid.add_row("proxy", proxy_val)
+    hwh_url = cfg.get("hits_webhook_url", "").strip()
+    if hwh_url:
+        hwh_val = f"[{C_OK}]on[/{C_OK}] [{C_MUTED}]({mask_url(hwh_url)})[/{C_MUTED}]"
+        grid.add_row("hits hook", hwh_val)
     grid.add_row("webhook", wh_val)
     taken_cached = get_cache_counts()["taken"]
     grid.add_row(
@@ -762,6 +768,7 @@ def settings_menu(cfg: Dict[str, Any]) -> None:
         stbl.add_row("gateway", mask_url(cfg.get("gateway_url", "")))
         stbl.add_row("proxies.txt", f"{proxy_count} valid loaded")
         stbl.add_row("webhook", mask_url(cfg.get("webhook_url", "")))
+        stbl.add_row("hits webhook", mask_url(cfg.get("hits_webhook_url", "")))
         stbl.add_row("workers / burst", f"gateway={gw_w} (burst {burst}/IP • {gw_to:.0f}s)  •  list={pl_w}")
         stbl.add_row("budget guard", f"cap={cap_str}  •  rate=${price:.2f}/GB")
         stbl.add_row("verify / ping", f"double-verify={dv}  •  instant-ping={ih}")
@@ -783,7 +790,8 @@ def settings_menu(cfg: Dict[str, Any]) -> None:
         mtbl.add_column(style="white")
         mtbl.add_row("1", "Switch proxy mode (direct / gateway / list)")
         mtbl.add_row("2", "Configure rotating gateway (DataImpulse / IPRoyal)")
-        mtbl.add_row("3", "Set Discord webhook URL")
+        mtbl.add_row("3", "Set Discord summary webhook URL")
+        mtbl.add_row("h", "Set Hits-Only live webhook (raw hits only + auto-send saved)")
         mtbl.add_row("4", "Test Discord webhook")
         mtbl.add_row("5", "Test current proxy / Chrome TLS connection (3 IPs)")
         mtbl.add_row("6", "Validate all proxies in proxies.txt (+ prune dead)")
@@ -853,6 +861,29 @@ def settings_menu(cfg: Dict[str, Any]) -> None:
             cfg["webhook_url"] = url
             save_config(cfg)
             console.print(f"[{C_OK}]saved[/{C_OK}]" if url else f"[{C_WARN}]webhook disabled[/{C_WARN}]")
+            pause()
+        elif choice == "h":
+            url = console.input(f"[{C_ACCENT}]›[/{C_ACCENT}] hits-only webhook URL (blank to disable): ").strip()
+            if url and not is_valid_webhook_url(url):
+                console.print(f"[{C_ERR}]invalid Discord webhook URL[/{C_ERR}]")
+                pause()
+                continue
+            cfg["hits_webhook_url"] = url
+            if url and cfg.get("webhook_url", "").strip() == url:
+                cfg["webhook_url"] = ""
+                console.print(f"[{C_WARN}]cleared duplicate summary webhook so this channel stays raw-hits only[/{C_WARN}]")
+            save_config(cfg)
+            if not url:
+                console.print(f"[{C_WARN}]hits-only webhook disabled[/{C_WARN}]")
+                pause()
+                continue
+            hits = sort_by_rarity(get_all_saved_hits())
+            if hits:
+                console.print(f"[{C_MUTED}]sending {len(hits):,} saved available username(s)...[/{C_MUTED}]")
+                ok, msg, sent_n = run_coro(send_plain_hits_webhook(url, hits))
+                console.print(f"[{C_OK if ok else C_ERR}]saved • sent {sent_n:,}/{len(hits):,} ({msg})[/{C_OK if ok else C_ERR}]")
+            else:
+                console.print(f"[{C_OK}]hits-only webhook saved[/{C_OK}]")
             pause()
         elif choice == "4":
             if not cfg.get("webhook_url"):

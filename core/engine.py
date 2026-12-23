@@ -45,7 +45,7 @@ FALLBACK_UA = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
 )
-TLS_HANDSHAKE_EST_BYTES = 5600
+TLS_HANDSHAKE_EST_BYTES = 10400
 
 
 def run_coro(coro: Any) -> Any:
@@ -511,6 +511,113 @@ async def send_webhook_report(
     )
 
 
+async def send_plain_hits_webhook(webhook_url: str, usernames: List[str]) -> Tuple[bool, str, int]:
+    if not webhook_url:
+        return False, "no hits webhook configured", 0
+    clean: List[str] = []
+    seen: Set[str] = set()
+    for u in usernames:
+        s = u.strip()
+        if s and s not in seen:
+            seen.add(s)
+            clean.append(s)
+    if not clean:
+        return True, "nothing to send", 0
+
+    chunks: List[List[str]] = []
+    cur: List[str] = []
+    cur_len = 0
+    for u in clean:
+        add_len = len(u) + (1 if cur else 0)
+        if cur and (cur_len + add_len) > 1900:
+            chunks.append(cur)
+            cur = [u]
+            cur_len = len(u)
+        else:
+            cur.append(u)
+            cur_len += add_len
+    if cur:
+        chunks.append(cur)
+
+    sent_total = 0
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        for idx, chunk in enumerate(chunks):
+            payload = {"content": chr(10).join(chunk)}
+            delivered = False
+            last_err = "failed"
+            for _ in range(5):
+                try:
+                    resp = await client.post(webhook_url, json=payload)
+                    if resp.status_code in (200, 204):
+                        sent_total += len(chunk)
+                        delivered = True
+                        break
+                    if resp.status_code == 429:
+                        wait = 2.0
+                        try:
+                            wait = float(resp.json().get("retry_after", 2.0)) + 0.5
+                        except Exception:
+                            pass
+                        await asyncio.sleep(min(wait, 20.0))
+                        continue
+                    last_err = f"HTTP {resp.status_code}: {resp.text[:140]}"
+                    break
+                except Exception as exc:
+                    last_err = str(exc)
+                    await asyncio.sleep(1.0)
+            if not delivered:
+                return False, last_err, sent_total
+            if idx + 1 < len(chunks):
+                await asyncio.sleep(0.6)
+    return True, "sent", sent_total
+
+
+class LiveHitsPusher:
+    def __init__(self, webhook_url: str) -> None:
+        self.webhook_url = webhook_url.strip()
+        self.queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+        self._task: Optional[asyncio.Task] = None
+        if self.webhook_url:
+            self._task = asyncio.create_task(self._worker())
+
+    def push(self, username: str) -> None:
+        if self._task is not None and username:
+            self.queue.put_nowait(username)
+
+    async def _worker(self) -> None:
+        while True:
+            first = await self.queue.get()
+            if first is None:
+                return
+            batch: List[str] = [first]
+            stop_after = False
+            deadline = time.monotonic() + 0.35
+            while len(batch) < 40:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                try:
+                    nxt = await asyncio.wait_for(self.queue.get(), timeout=rem)
+                except asyncio.TimeoutError:
+                    break
+                if nxt is None:
+                    stop_after = True
+                    break
+                batch.append(nxt)
+            await send_plain_hits_webhook(self.webhook_url, batch)
+            if stop_after:
+                return
+
+    async def close(self) -> None:
+        if self._task is not None:
+            self.queue.put_nowait(None)
+            try:
+                await self._task
+            except Exception:
+                pass
+            self._task = None
+
+
 async def send_instant_hit_webhook(webhook_url: str, username: str, source_label: str) -> None:
     if not webhook_url:
         return
@@ -705,6 +812,8 @@ async def run_batch(
     double_verify = bool(cfg.get("double_verify", True)) and (proxy_mode != "none")
     instant_wh = bool(cfg.get("instant_hit_webhook", False)) and bool(cfg.get("webhook_url"))
     wh_url = cfg.get("webhook_url", "")
+    hits_wh_url = cfg.get("hits_webhook_url", "").strip()
+    live_pusher = LiveHitsPusher(hits_wh_url) if hits_wh_url else None
 
     start_time = time.monotonic()
     last_emit = 0.0
@@ -962,8 +1071,11 @@ async def run_batch(
                                     checked_ok.append(username)
                                     writer.maybe_flush()
                                     consecutive_failures = 0
-                                if v_state in ("confirmed", "unverified") and instant_wh:
-                                    spawn_bg(send_instant_hit_webhook(wh_url, username, meta.profile_key))
+                                if v_state in ("confirmed", "unverified"):
+                                    if live_pusher is not None:
+                                        live_pusher.push(username)
+                                    if instant_wh:
+                                        spawn_bg(send_instant_hit_webhook(wh_url, username, meta.profile_key))
                             elif taken_flag is True:
                                 async with state_lock:
                                     taken.append(username)
@@ -1089,6 +1201,8 @@ async def run_batch(
             except (NotImplementedError, RuntimeError, ValueError):
                 pass
         writer.maybe_flush(force=True)
+        if live_pusher is not None:
+            await live_pusher.close()
         if bg_tasks:
             await asyncio.gather(*list(bg_tasks), return_exceptions=True)
         if direct_client is not None:
@@ -1150,6 +1264,7 @@ async def run_watchlist_monitor(
     stop_event = external_stop if external_stop is not None else asyncio.Event()
     round_num = 0
     wh_url = cfg.get("webhook_url", "")
+    hits_wh_url = cfg.get("hits_webhook_url", "").strip()
     loop = asyncio.get_running_loop()
     sigint_installed = False
 
@@ -1229,6 +1344,8 @@ async def run_watchlist_monitor(
                                     alerted.add(u)
                                     watch_writer.queue_hit(u)
                                     watch_writer.maybe_flush(force=True)
+                                    if hits_wh_url:
+                                        await send_plain_hits_webhook(hits_wh_url, [u])
                                     if wh_url:
                                         await send_instant_hit_webhook(wh_url, u, "watchlist")
                             else:

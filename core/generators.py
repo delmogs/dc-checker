@@ -63,55 +63,52 @@ def validate_username(raw: str) -> Tuple[bool, str, str]:
 
 
 def score_username(u: str) -> Tuple[str, int]:
-    """Score aesthetic and rarity value of a username -> (tier, points)."""
     pts = 0
     n = len(u)
     if n == 2:
-        pts += 100
+        pts += 120
     elif n == 3:
-        pts += 84
+        pts += 105
     elif n == 4:
-        pts += 64
+        pts += 82
     elif n == 5:
-        pts += 48
+        pts += 52
     elif n <= 7:
-        pts += 34
-    elif n <= 9:
-        pts += 22
+        pts += 40
+    elif n <= 10:
+        pts += 32
     else:
-        pts += 12
+        pts += 10
 
     is_alpha = u.isalpha()
     has_digit = any(c.isdigit() for c in u)
     has_sym = ("_" in u) or ("." in u)
 
     if is_alpha:
-        pts += 24
-    elif not has_digit and has_sym and (u.count("_") + u.count(".") == 1):
-        pts += 14
+        pts += 18
     elif not has_sym:
         pts += 10
+    elif not has_digit and (u.count("_") + u.count(".") == 1):
+        pts += 6
 
-    if not has_digit:
-        pts += 6
-    if not has_sym:
-        pts += 6
+    if not has_digit and not has_sym:
+        pts += 4
 
     if n >= 3 and u == u[::-1]:
         pts += 14
     elif n == 4 and u[:2] == u[2:]:
-        pts += 12
+        pts += 10
 
-    if is_alpha and n <= 8:
+    if is_alpha and 5 <= n <= 8:
         v_count = sum(1 for c in u if c in VOWELS)
         if 1 <= v_count <= max(1, n - 1):
             alternations = sum(
                 1 for i in range(n - 1) if (u[i] in VOWELS) != (u[i + 1] in VOWELS)
             )
             if alternations >= n - 2:
-                pts += 12
+                pts += 4
         if all(c in (CLEAN_CONSONANTS + "aeiou") for c in u):
-            pts += 5
+            pts += 2
 
     if pts >= 90:
         return "S", pts
@@ -496,7 +493,7 @@ def estimate_bandwidth(count: int, burst_per_ip: int = 1, price_per_gb: float = 
     if count <= 0:
         return 0.0, 0.0
     b = max(1, int(burst_per_ip))
-    bytes_per_check = (5600.0 / b) + 1200.0
+    bytes_per_check = (10400.0 / b) + 1800.0
     mb = (count * bytes_per_check) / (1024.0 * 1024.0)
     cost = (mb / 1024.0) * max(0.0, float(price_per_gb))
     return mb, cost
