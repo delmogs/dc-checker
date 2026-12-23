@@ -1,16 +1,16 @@
 # dc-checker
 
-> **Beta (`v0.4.0-beta`):** This project is in early beta. Expect bugs, rough edges, and breaking changes. It was built with AI assistance and uses an undocumented Discord endpoint that Discord can throttle or change without notice.
+> **Beta (`v0.5.0-beta`):** Active beta release. Expect bugs and breaking changes. Built with AI assistance and uses an undocumented unauthenticated Discord endpoint that Discord can throttle or change without notice.
 
-Terminal Discord username availability checker using the unauthenticated registration endpoint (no Discord account token required). Bring your own proxies and optional Discord webhook.
+High-throughput Discord username availability checker with both a **Rich Terminal UI** and a **zero-dependency Local Desktop GUI** (`127.0.0.1`). No Discord account token required - bring your own proxies and optional Discord webhook.
 
-## Features
-- **Engine:** `curl_cffi` (Chrome TLS/HTTP2 impersonation) + `uvloop` on Linux/macOS, with automatic fallback to `httpx` and standard `asyncio`.
-- **Bandwidth-Saving Rotation:** Reuses each rotating proxy tunnel for a configurable HTTP/2 micro-burst (`1-15` checks, auto-tuned down on `429`) before rotating IPs.
-- **Scan Modes:** 2/3/4-character, custom length (`5-32`), specific usernames, phonetic/pattern masks (`KVKV`, `KVCKV`, `L.LL`, custom), `.txt` wordlists, and a watchlist drop monitor.
-- **Rarity Ranking:** Scores and sorts available hits `[S / A / B / C]` by length, letter purity, pronounceability, and symmetry.
-- **Crash-Safe Storage & Budget Guard:** Streams hits (`results/<profile>.txt`) and checked history (`history/<profile>.checked`) to disk mid-scan, tracks estimated MB/cost, and supports a hard MB stop cap.
-- **Webhooks & Proxy Tools:** Posts ranked batch embeds (auto-attaching `.txt` on large batches), optional instant hit pings, and a bulk proxy validator with dead-proxy pruning.
+## What Is Inside
+- **Dual Interface:** Launch in Terminal (`--tui`) or Local Desktop GUI (`--gui`), or choose interactively on startup.
+- **English Dictionary Engine:** 7 built-in curated packs (`Niche`, `Goth`, `Com`, `Cyber`, `Mythology`, `Nature`, `Romaji`) plus the full **~370,000-word English dictionary** (auto-downloaded and cached locally), with length filters and clean `_` / `.` variant generators.
+- **Fast C-Backed Network Engine:** `curl_cffi` (Chrome TLS/HTTP2 impersonation) + `uvloop` on Linux/macOS, with automatic fallback to `httpx` and `asyncio`.
+- **Scan Modes:** 2/3/4-char, custom length (`5-32`), English Dictionary, phonetic/pattern masks (`KVKV`, `KVCKV`, `KVK_`, `L.LL`, custom), specific usernames, `.txt` wordlists, and live watchlist drop monitoring.
+- **Smart Proxy & Budget Guard:** Rotating gateway + static `proxies.txt` pool, 3-IP gateway health probe, CAPTCHA-on-400 handling, smooth burst auto-tuning, live MB/$ meter, and optional hard MB cap.
+- **Vault & Exports:** Crash-safe streaming persistence (`results/`, `history/`), `[S / A / B / C]` rarity ranking, cross-platform clipboard copy, CSV/JSON export, and ranked Discord webhook embeds.
 
 ## Quick Start
 Requires Python 3.10+.
@@ -24,18 +24,29 @@ pip install -r requirements.txt
 python checker.py
 ```
 
-Open **Settings (`s`)** inside the app to add your own Discord webhook URL, rotating proxy gateway, or static proxies (`proxies.txt`, one per line in `http://user:pass@ip:port`, `socks5://user:pass@ip:port`, or `ip:port:user:pass` format). Local config, proxies, results, and history are git-ignored.
+Configure your proxy gateway, `proxies.txt`, and Discord webhook in **Settings**. Private files (`config.json`, `proxies.txt`, `results/`, `history/`, `wordlists/`) are git-ignored and stay local.
 
-## CLI Usage
+## CLI Examples
 ```bash
-python checker.py --check name1,name2
-python checker.py --pattern KVKV --count 500 --workers 20 --burst 3 --max-mb 10
-python checker.py --length 4 --charset 123 --count 1000
-python checker.py --wordlist wordlists/words.txt --count 500
+python checker.py --gui
+python checker.py --tui
+python checker.py --dict goth --min-len 4 --max-len 8 --variant clean_mix --count 200
+python checker.py --dict all --min-len 5 --max-len 7 --count 500
+python checker.py --pattern KVCKV --count 500 --workers 35 --burst 1
+python checker.py --check name1,name2 --direct
 python checker.py --watch target1,target2 --interval 60
 ```
 
-## Notes & Disclaimer
-- Direct mode (no proxy) is only for quick tests; Discord rate-limits single IPs aggressively.
-- Discord enforces undisclosed reserved-word rules, so a handle reported as available can still be rejected on the actual rename screen.
-- For personal/educational availability checks only. Respect rate limits.
+## Architecture
+```text
+checker.py            # CLI + Terminal/GUI launcher
+core/config.py        # Settings, proxy parsing, stats cache, clipboard, CSV/JSON exports
+core/dictionaries.py  # 7 curated packs + ~370k English dictionary loader
+core/generators.py    # Validation, rarity scoring, pattern/length/variant generators
+core/engine.py        # Async curl_cffi + uvloop engine, streaming writer, webhooks
+ui/tui.py             # Rich Terminal UI
+ui/gui.py             # Localhost web GUI (ThreadingHTTPServer + SSE)
+```
+
+## Disclaimer
+For personal and educational availability checks only. Respect rate limits. Discord enforces undisclosed reserved-word checks, so an available handle can still be rejected on the rename screen.
